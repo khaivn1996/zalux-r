@@ -2839,8 +2839,8 @@ impl SettingsModalView {
                 "Liquid Glass",
                 t(
                     lang,
-                    "Hiệu ứng kính cho thanh điều hướng và khung soạn tin. Tự tạm ngưng ở OLED.",
-                    "Glass styling for navigation and the composer. Paused in OLED.",
+                    "Nền sóng xanh–tím và các khung kính. Tự tạm ngưng ở OLED.",
+                    "A blue-violet wave backdrop and glass panels. Paused in OLED.",
                 ),
                 cfg.liquid_glass,
                 false,

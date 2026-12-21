@@ -154,7 +154,7 @@ pub struct RootShell {
     prev_group_open: bool,
     last_theme: String,
     #[cfg(target_os = "windows")]
-    last_caption_theme: (String, bool),
+    last_caption_theme: (String, bool, bool),
     last_primary: String,
     raw_nav_hovered: bool,
     nav_hovered: bool,
@@ -233,9 +233,11 @@ impl RootShell {
                 let settings = &this.store.read(cx).shell_settings;
                 if this.last_caption_theme.0 != settings.theme
                     || this.last_caption_theme.1 != settings.oled_dark
+                    || this.last_caption_theme.2 != settings.liquid_glass
                 {
-                    this.last_caption_theme = (settings.theme.clone(), settings.oled_dark);
-                    sync_native_titlebar(window, &settings.theme);
+                    this.last_caption_theme =
+                        (settings.theme.clone(), settings.oled_dark, settings.liquid_glass);
+                    sync_native_titlebar(window, &settings.theme, settings.liquid_glass);
                 }
             }
             let unread = this.store.read(cx).unread_total();
@@ -299,7 +301,8 @@ impl RootShell {
             #[cfg(target_os = "windows")]
             if active {
                 // Recheck contrast settings when coming back from Windows Settings.
-                sync_native_titlebar(window, &this.store.read(cx).shell_settings.theme);
+                let settings = &this.store.read(cx).shell_settings;
+                sync_native_titlebar(window, &settings.theme, settings.liquid_glass);
             }
             if !active {
                 this.cancel_droplet_drag(cx);
@@ -346,7 +349,7 @@ impl RootShell {
             let changed = theme::sync_window_appearance(window.appearance());
             let cur_theme = this.store.read(cx).shell_settings.theme.clone();
             #[cfg(target_os = "windows")]
-            sync_native_titlebar(window, &cur_theme);
+            sync_native_titlebar(window, &cur_theme, this.store.read(cx).shell_settings.liquid_glass);
             if changed && cur_theme.eq_ignore_ascii_case("system") {
                 theme::sync_gpui_component_theme(&cur_theme, Some(window), cx);
                 cx.notify();
@@ -368,8 +371,9 @@ impl RootShell {
         theme::sync_gpui_component_theme(&initial_theme, Some(window), cx);
         #[cfg(target_os = "windows")]
         let last_caption_theme = {
-            sync_native_titlebar(window, &initial_theme);
-            (initial_theme.clone(), store.read(cx).shell_settings.oled_dark)
+            let settings = &store.read(cx).shell_settings;
+            sync_native_titlebar(window, &initial_theme, settings.liquid_glass);
+            (initial_theme.clone(), settings.oled_dark, settings.liquid_glass)
         };
 
         Self {
@@ -1279,9 +1283,10 @@ fn render_mobile_contacts_tabs(
 }
 
 #[cfg(target_os = "windows")]
-fn sync_native_titlebar(window: &Window, theme_name: &str) {
+fn sync_native_titlebar(window: &Window, theme_name: &str, glass: bool) {
     let pal = theme::palette(theme_name);
-    system::window_caption::sync(window, pal.bg2.to_rgb(), pal.text.to_rgb());
+    let caption = theme::liquid_glass::caption(pal, glass);
+    system::window_caption::sync(window, caption.to_rgb(), pal.text.to_rgb());
 }
 
 /// Thanh tiêu đề + vùng kéo đổi kích thước dự phòng (Client-Side Decorations)
@@ -1762,6 +1767,7 @@ impl Render for RootShell {
         if want_floating != (self.floating_slide_target > 0.5) {
             self.start_floating_slide(want_floating, cx);
         }
+        let glass = theme::liquid_glass::active(pal, self.store.read(cx).shell_settings.liquid_glass);
         let mut root = div()
             .id("zalux-root-shell")
             .track_focus(&self.focus_handle)
@@ -1797,7 +1803,8 @@ impl Render for RootShell {
                 self.store.read(cx).shell_settings.liquid_glass,
                 theme::liquid_glass::Chrome::Backdrop,
             ))
-            .text_color(pal.text);
+            .text_color(pal.text)
+            .when(glass, |d| d.child(theme::liquid_glass::wave_backdrop(pal)));
         let hotkey_recording = self.store.read(cx).settings_open
             && self.settings_modal.read(cx).is_recording_hotkey_pub();
         if !hotkey_recording {
@@ -1840,7 +1847,14 @@ impl Render for RootShell {
             .flex_1()
             .min_h(px(0.0))
             .min_w(px(0.0))
-            .overflow_hidden();
+            .overflow_hidden()
+            .when(glass && !is_mobile, |d| {
+                d.mx(px(12.0))
+                    .my(px(10.0))
+                    .rounded(px(17.0))
+                    .border_1()
+                    .border_color(theme::liquid_glass::frame_edge(pal))
+            });
 
         if show_docked_nav {
             let nav_w = nav_panel_w * dock_p;

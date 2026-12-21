@@ -4,8 +4,10 @@ Vào **Thiết lập → Chung → Liquid Glass** để bật. Tùy chọn mặc
 lưu qua lần mở lại, và đi theo tông Sáng/Tối/Hệ thống. OLED vẫn giữ nền
 đen: hiệu ứng tự tạm ngưng mà không xóa tùy chọn đã lưu.
 
-Bản này sử dụng nền chuyển sắc xanh–tím phủ toàn khung bên trong ứng dụng,
-với các lớp phủ bán trong ở danh sách hội thoại, bong bóng tin và ô soạn.
+Bản này dùng một hình sóng xanh–tím vẽ bằng SVG chạy liền dưới cả khung ứng dụng,
+với thanh bên trái tách nhẹ và mép khung bo có viền sáng. Danh sách hội thoại,
+đầu chat, panel thông tin khi nằm cạnh chat, bong bóng tin và ô soạn có nền
+bán trong. Chế độ Sáng dùng cùng hình nền với mức màu dịu hơn.
 Tin đi giữ màu nhấn; sticker, bình chọn, ảnh độc lập và tin có kiểu chữ riêng
 giữ nguyên cách hiển thị. Khi dùng ảnh nền chat, ứng dụng làm mờ một bản sao
 trên luồng nền, thêm lớp phủ để giữ độ đọc và chỉ giữ kết quả cho ảnh đang dùng.
@@ -13,13 +15,16 @@ Cài đặt ảnh gốc không đổi. Lúc đợi làm mờ, nền chuyển s�
 
 Thiết kế lấy cảm hứng từ [Apple HIG: Materials](https://developer.apple.com/design/human-interface-guidelines/materials).
 Đây là hiệu ứng kính trên nền bên trong Zalux, không chụp desktop, không làm
-mờ từng bong bóng khi cuộn và không đổi thanh tiêu đề Windows. Không thêm
+mờ từng bong bóng khi cuộn. Thanh tiêu đề Windows chỉ đổi màu theo nền,
+không thay các nút và hành vi cửa sổ mặc định. Không thêm
 thư viện, shader hoặc hoạt ảnh.
 
 ## Kiểm tra bản thử Windows
 
 - Trong một hội thoại với tin đến và tin đi, bật/tắt ở cùng một góc để so sánh
-  nền, bong bóng và ô nhập. Thử ở Sáng, Tối, Hệ thống và OLED, cửa sổ rộng/hẹp.
+  nền, bong bóng và ô nhập. Mở panel thông tin ở cửa sổ rộng để kiểm tra nền
+  chạy liền qua ba cột; ở cửa sổ hẹp đảm bảo drawer vẫn dễ đọc. Thử ở Sáng, Tối,
+  Hệ thống và OLED.
 - Thử không dùng ảnh nền và dùng ảnh sáng/tối. Đổi nhanh giữa các hội thoại
   có ảnh khác nhau: ảnh cũ không được lóe lên, và ảnh gốc phải trở lại khi tắt.
 - Thử tin chữ, tin có ảnh kèm chú thích, tin đang gửi, tin lỗi, sticker và

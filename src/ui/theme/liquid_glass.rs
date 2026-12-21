@@ -1,12 +1,52 @@
 //! Layered GPUI glass over an in-app backdrop. No window capture or per-row blur.
 
-use gpui::{linear_color_stop, linear_gradient, Background, Hsla};
+use gpui::prelude::*;
+use gpui::{
+    div, img, linear_color_stop, linear_gradient, Background, Div, Hsla, Image, ImageFormat,
+    ObjectFit,
+};
+use std::sync::{Arc, LazyLock};
+
+static WAVE_ART: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Svg,
+        include_bytes!("../../../assets/theme/glass-wave.svg").to_vec(),
+    ))
+});
+
+/// One in-app scene serves all the panes, with a diffuse version for light mode.
+pub(crate) fn wave_backdrop(pal: Palette) -> Div {
+    div().absolute().top_0().left_0().size_full().child(
+        img(WAVE_ART.clone())
+            .size_full()
+            .object_fit(ObjectFit::Cover)
+            .opacity(if pal.is_dark { 1.0 } else { 0.29 }),
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn caption(pal: Palette, enabled: bool) -> Hsla {
+    if active(pal, enabled) {
+        hex(if pal.is_dark { 0x243b56 } else { 0xe3effd })
+    } else {
+        pal.bg2
+    }
+}
+
+pub(crate) fn frame_edge(pal: Palette) -> Hsla {
+    if pal.is_dark {
+        hexa(0xc0ddff, 0.41)
+    } else {
+        hexa(0xffffff, 0.91)
+    }
+}
 
 use super::{hex, hexa, mix_rgb, Palette};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Chrome {
     Toolbar,
+    ChatHeader,
     Rail,
     Sidebar,
     Backdrop,
@@ -48,7 +88,7 @@ pub(crate) fn background(pal: Palette, enabled: bool, chrome: Chrome) -> Backgro
 
 fn stops(pal: Palette, enabled: bool, chrome: Chrome) -> (Hsla, Option<Hsla>) {
     let existing = match chrome {
-        Chrome::Toolbar | Chrome::Sidebar => pal.bg2,
+        Chrome::Toolbar | Chrome::ChatHeader | Chrome::Sidebar => pal.bg2,
         Chrome::Backdrop => pal.bg,
         Chrome::Bubble { mine: true } => pal.mine,
         Chrome::Bubble { mine: false } if pal.is_dark => pal.surface2,
@@ -63,14 +103,13 @@ fn stops(pal: Palette, enabled: bool, chrome: Chrome) -> (Hsla, Option<Hsla>) {
     }
 
     match chrome {
-        Chrome::Rail => {
-            // Preserve icon contrast with all accent choices. Tint away from the ink.
-            let away_from_ink = if pal.rail_ink.l > 0.5 { -0.07 } else { 0.07 };
-            let finish = Hsla {
-                l: (existing.l + away_from_ink).clamp(0.0, 1.0),
-                ..existing
-            };
-            (existing, Some(finish))
+        Chrome::Rail => rail_stops(pal),
+        Chrome::ChatHeader => {
+            if pal.is_dark {
+                (hexa(0x1d2f4a, 0.88), Some(hexa(0x172637, 0.86)))
+            } else {
+                (hexa(0xfaffff, 0.92), Some(hexa(0xeaf2ff, 0.87)))
+            }
         }
         Chrome::Toolbar => {
             let reflection = hex(if pal.is_dark { 0x1d2b41 } else { 0xe9f1fc });
@@ -78,7 +117,7 @@ fn stops(pal: Palette, enabled: bool, chrome: Chrome) -> (Hsla, Option<Hsla>) {
         }
         Chrome::Sidebar => {
             if pal.is_dark {
-                (hexa(0x263753, 0.94), Some(hexa(0x161d32, 0.94)))
+                (hexa(0x16263f, 0.80), Some(hexa(0x121c32, 0.81)))
             } else {
                 (hexa(0xfaffff, 0.87), Some(hexa(0xe2e9ff, 0.88)))
             }
@@ -123,6 +162,15 @@ fn stops(pal: Palette, enabled: bool, chrome: Chrome) -> (Hsla, Option<Hsla>) {
     }
 }
 
+fn rail_stops(pal: Palette) -> (Hsla, Option<Hsla>) {
+    // The accent picker can flip rail foreground to dark, independent of theme.
+    if pal.rail_ink.l > 0.5 {
+        (hexa(0x233452, 0.88), Some(hexa(0x221f3b, 0.84)))
+    } else {
+        (hexa(0xf7fcff, 0.88), Some(hexa(0xe5eaff, 0.86)))
+    }
+}
+
 fn opaque(color: Hsla) -> Hsla {
     Hsla { a: 1.0, ..color }
 }
@@ -141,6 +189,7 @@ mod tests {
         ] {
             for (chrome, expected) in [
                 (Chrome::Toolbar, pal.bg2),
+                (Chrome::ChatHeader, pal.bg2),
                 (Chrome::Rail, pal.rail),
                 (Chrome::Sidebar, pal.bg2),
                 (Chrome::Backdrop, pal.bg),
@@ -216,6 +265,7 @@ mod tests {
         for pal in palettes {
             for chrome in [
                 Chrome::Toolbar,
+                Chrome::ChatHeader,
                 Chrome::Sidebar,
                 Chrome::Bubble { mine: false },
                 Chrome::Bubble { mine: true },
@@ -239,13 +289,43 @@ mod tests {
     }
 
     #[test]
-    fn rail_changes_lightness_away_from_existing_ink() {
+    fn native_caption_tints_only_while_glass_is_active() {
+        let light = light_palette();
+        let dark = dark_palette();
+        let oled = oled_palette();
+        assert_eq!(caption(light, false), light.bg2);
+        assert_eq!(caption(oled, true), oled.bg2);
+        assert_ne!(caption(light, true), light.bg2);
+        assert_ne!(caption(dark, true), dark.bg2);
+    }
+
+    #[test]
+    fn wave_backdrop_asset_rasterizes_at_preview_size() {
+        let renderer = gpui::SvgRenderer::new(Arc::new(()));
+        let svg = renderer
+            .parse_svg(include_bytes!("../../../assets/theme/glass-wave.svg"))
+            .unwrap();
+        let size = gpui::size(gpui::DevicePixels(320), gpui::DevicePixels(200));
+        let rendered = renderer
+            .render_parsed(&svg, gpui::SvgSize::ExactSize(size))
+            .unwrap();
+        let pixels = rendered.as_bytes(0).unwrap();
+        assert_eq!(pixels.len(), 320 * 200 * 4);
+        assert!(pixels.chunks_exact(4).all(|rgba| rgba[3] == 255));
+        assert!(pixels.chunks_exact(4).any(|pixel| pixel != &pixels[..4]));
+    }
+
+    #[test]
+    fn rail_preserves_contrast_direction_for_both_accent_inks() {
         let mut pal = light_palette();
         for ink in [hex(0x000000), hex(0xffffff)] {
             pal.rail_ink = ink;
             let (start, end) = stops(pal, true, Chrome::Rail);
             let end = end.expect("material");
-            assert!((end.l - ink.l).abs() >= (start.l - ink.l).abs());
+            for sample in [start, end] {
+                assert!((sample.l - ink.l).abs() > 0.7);
+                assert!(sample.a < 1.0);
+            }
         }
     }
 }

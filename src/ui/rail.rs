@@ -610,9 +610,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
 
     let _ = rail_tab_label(current_tab, lang);
 
+    let glass = super::theme::liquid_glass::active(pal, liquid_glass);
     div()
         .id("main-rail")
-        .w(px(64.0))
+        .w(px(if glass { 56.0 } else { 64.0 }))
         .h_full()
         .flex_shrink_0()
         .bg(super::theme::liquid_glass::background(
@@ -622,6 +623,12 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         ))
         .border_r_1()
         .border_color(pal.line_soft)
+        .when(glass, |d| {
+            d.mr(px(8.0))
+                .rounded(px(15.0))
+                .border_1()
+                .border_color(super::theme::liquid_glass::frame_edge(pal))
+        })
         .flex()
         .flex_col()
         .items_center()

@@ -1762,10 +1762,17 @@ impl ChatPaneView {
             .bg(super::theme::liquid_glass::background(
                 pal,
                 self.store.read(cx).shell_settings.liquid_glass,
-                super::theme::liquid_glass::Chrome::Toolbar,
+                super::theme::liquid_glass::Chrome::ChatHeader,
             ))
             .border_b_1()
-            .border_color(pal.line_soft)
+            .border_color(if super::theme::liquid_glass::active(
+                pal,
+                self.store.read(cx).shell_settings.liquid_glass,
+            ) {
+                super::theme::liquid_glass::frame_edge(pal)
+            } else {
+                pal.line_soft
+            })
             .flex()
             .items_center()
             .justify_between()

@@ -3685,7 +3685,11 @@ impl Render for InfoPanelView {
             .w(px(info_w))
             .h_full()
             .flex_shrink_0()
-            .bg(pal.bg2)
+            .bg(super::theme::liquid_glass::background(
+                pal,
+                self.store.read(cx).shell_settings.liquid_glass && !is_overlay,
+                super::theme::liquid_glass::Chrome::Sidebar,
+            ))
             .border_l_1()
             .border_color(if is_overlay {
                 pal.border_strong
