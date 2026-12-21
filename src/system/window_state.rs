@@ -1447,7 +1447,7 @@ mod tests {
         let s = ShellSettings {
             theme: "light".into(),
             oled_dark: false,
-            liquid_glass: false,
+            liquid_glass: true,
             lang: "en".into(),
             ui_zoom: 135,
             font_family: "inter".into(),
@@ -1505,7 +1505,8 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 44);
+        assert_eq!(obj.len(), 45);
+        assert_eq!(v["liquid_glass"], true);
         // 5 trường mới (S5) serialize/deserialize chuẩn.
         assert_eq!(v["screenshot_default_send"], false);
         assert_eq!(v["screenshot_show_loupe"], false);
