@@ -5571,7 +5571,11 @@ impl Render for SidebarView {
             .w(px(sidebar_w))
             .h_full()
             .flex_shrink_0()
-            .bg(pal.bg2)
+            .bg(super::theme::liquid_glass::background(
+                pal,
+                self.store.read(cx).shell_settings.liquid_glass,
+                super::theme::liquid_glass::Chrome::Sidebar,
+            ))
             .when(!is_mobile, |d| {
                 d.border_r_1().border_color(if compact_layout {
                     pal.border_strong

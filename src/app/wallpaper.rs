@@ -8,6 +8,7 @@ use super::{spawn_bg, tokio_rt, AppStore};
 use crate::api;
 use crate::i18n::t;
 pub use photo::{Effects, Picture};
+pub(crate) use photo::GLASS_MIN_BLUR;
 pub use zalo_app::db::wallpaper::Preset;
 
 #[derive(Default)]

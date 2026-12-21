@@ -3370,6 +3370,7 @@ impl Render for ComposerView {
             store.shell_settings.liquid_glass,
             composer_glass,
         );
+        let glass = super::theme::liquid_glass::active(pal, store.shell_settings.liquid_glass);
         // Vỏ 2 tầng nổi (floating card) trên nền đồng màu `pal.chat_bg`, viền sáng + glow khi focus:
         let mut shell = div()
             .id("composer-shell")
@@ -3387,6 +3388,8 @@ impl Render for ComposerView {
                 } else {
                     pal.accent
                 }
+            } else if glass {
+                super::theme::liquid_glass::rim(pal)
             } else {
                 pal.border_strong
             })

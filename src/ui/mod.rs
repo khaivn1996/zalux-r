@@ -1792,7 +1792,11 @@ impl Render for RootShell {
             .size_full()
             .overflow_hidden()
             .font_family(theme::current_ui_font_family())
-            .bg(pal.bg)
+            .bg(theme::liquid_glass::background(
+                pal,
+                self.store.read(cx).shell_settings.liquid_glass,
+                theme::liquid_glass::Chrome::Backdrop,
+            ))
             .text_color(pal.text);
         let hotkey_recording = self.store.read(cx).settings_open
             && self.settings_modal.read(cx).is_recording_hotkey_pub();

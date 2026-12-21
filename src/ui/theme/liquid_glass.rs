@@ -1,15 +1,37 @@
-//! Static GPUI material for controls, inspired by Apple HIG Regular Liquid Glass.
-//! Keep content and interaction layers intact. No backdrop capture, shaders, or timers.
+//! Layered GPUI glass over an in-app backdrop. No window capture or per-row blur.
 
 use gpui::{linear_color_stop, linear_gradient, Background, Hsla};
 
-use super::{hex, Palette};
+use super::{hex, hexa, mix_rgb, Palette};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Chrome {
     Toolbar,
     Rail,
+    Sidebar,
+    Backdrop,
+    Bubble { mine: bool },
     Composer { wallpaper: bool },
+}
+
+pub(crate) fn active(pal: Palette, enabled: bool) -> bool {
+    enabled && !pal.is_oled
+}
+
+pub(crate) fn rim(pal: Palette) -> Hsla {
+    if pal.is_dark {
+        hexa(0xb6d7ff, 0.42)
+    } else {
+        hexa(0xffffff, 0.94)
+    }
+}
+
+pub(crate) fn wallpaper_scrim(pal: Palette) -> Hsla {
+    if pal.is_dark {
+        hexa(0x121d35, 0.50)
+    } else {
+        hexa(0xeaf3ff, 0.51)
+    }
 }
 
 pub(crate) fn background(pal: Palette, enabled: bool, chrome: Chrome) -> Background {
@@ -26,13 +48,17 @@ pub(crate) fn background(pal: Palette, enabled: bool, chrome: Chrome) -> Backgro
 
 fn stops(pal: Palette, enabled: bool, chrome: Chrome) -> (Hsla, Option<Hsla>) {
     let existing = match chrome {
-        Chrome::Toolbar => pal.bg2,
+        Chrome::Toolbar | Chrome::Sidebar => pal.bg2,
+        Chrome::Backdrop => pal.bg,
+        Chrome::Bubble { mine: true } => pal.mine,
+        Chrome::Bubble { mine: false } if pal.is_dark => pal.surface2,
+        Chrome::Bubble { mine: false } => pal.surface,
         Chrome::Rail => pal.rail,
         Chrome::Composer { wallpaper: true } => opaque(pal.composer_bg),
         Chrome::Composer { wallpaper: false } => pal.composer_bg,
     };
 
-    if !enabled || pal.is_oled {
+    if !active(pal, enabled) {
         return (existing, None);
     }
 
@@ -50,16 +76,49 @@ fn stops(pal: Palette, enabled: bool, chrome: Chrome) -> (Hsla, Option<Hsla>) {
             let reflection = hex(if pal.is_dark { 0x1d2b41 } else { 0xe9f1fc });
             (reflection, Some(opaque(existing)))
         }
-        Chrome::Composer { wallpaper } => {
-            let mut reflection = hex(if pal.is_dark { 0x24334a } else { 0xf8fcff });
-            let mut finish = hex(if pal.is_dark { 0x111a2a } else { 0xe4eefb });
-            // A strong scrim prevents scrolling text from showing through the editor.
-            // Over custom wallpaper keep both endpoints opaque regardless of photo brightness.
-            if !wallpaper {
-                reflection.a = 0.98;
-                finish.a = 0.95;
+        Chrome::Sidebar => {
+            if pal.is_dark {
+                (hexa(0x263753, 0.94), Some(hexa(0x161d32, 0.94)))
+            } else {
+                (hexa(0xfaffff, 0.87), Some(hexa(0xe2e9ff, 0.88)))
             }
+        }
+        Chrome::Backdrop => {
+            if pal.is_dark {
+                (hex(0x294669), Some(hex(0x27203f)))
+            } else {
+                (hex(0xc6e4fa), Some(hex(0xe4d8f5)))
+            }
+        }
+        Chrome::Bubble { mine } => {
+            // Keep the configured send tint; the opposing surface is neutral.
+            let tint = if mine && pal.is_dark {
+                hex(mix_rgb(0x16263f, pal.accent_rgb, 0.12))
+            } else {
+                existing
+            };
+            let finish = Hsla { a: 0.93, ..tint };
+            let reflection = if mine {
+                Hsla {
+                    l: (tint.l + if pal.is_dark { 0.02 } else { 0.06 }).min(1.0),
+                    a: 0.94,
+                    ..tint
+                }
+            } else if pal.is_dark {
+                hexa(0x364863, 0.94)
+            } else {
+                hexa(0xffffff, 0.94)
+            };
             (reflection, Some(finish))
+        }
+        Chrome::Composer { .. } => {
+            // Slight translucency is visible; the strong scrim keeps scrolling
+            // text behind the composer from competing with the draft.
+            if pal.is_dark {
+                (hexa(0x273c5a, 0.94), Some(hexa(0x171d35, 0.91)))
+            } else {
+                (hexa(0xf9fdff, 0.94), Some(hexa(0xe3eafd, 0.91)))
+            }
         }
     }
 }
@@ -83,6 +142,17 @@ mod tests {
             for (chrome, expected) in [
                 (Chrome::Toolbar, pal.bg2),
                 (Chrome::Rail, pal.rail),
+                (Chrome::Sidebar, pal.bg2),
+                (Chrome::Backdrop, pal.bg),
+                (Chrome::Bubble { mine: true }, pal.mine),
+                (
+                    Chrome::Bubble { mine: false },
+                    if pal.is_dark {
+                        pal.surface2
+                    } else {
+                        pal.surface
+                    },
+                ),
                 (Chrome::Composer { wallpaper: false }, pal.composer_bg),
                 (
                     Chrome::Composer { wallpaper: true },
@@ -95,27 +165,31 @@ mod tests {
     }
 
     #[test]
-    fn material_has_a_visible_gradient_and_wallpaper_keeps_opaque_scrim() {
+    fn backdrop_is_opaque_and_chat_surfaces_are_translucent() {
         for pal in [dark_palette(), light_palette()] {
+            let (start, end) = stops(pal, true, Chrome::Backdrop);
+            let end = end.expect("material");
+            assert_ne!(start, end);
+            assert_eq!(start.a, 1.0);
+            assert_eq!(end.a, 1.0);
             for chrome in [
-                Chrome::Toolbar,
-                Chrome::Rail,
+                Chrome::Sidebar,
                 Chrome::Composer { wallpaper: true },
+                Chrome::Composer { wallpaper: false },
+                Chrome::Bubble { mine: false },
+                Chrome::Bubble { mine: true },
             ] {
                 let (start, end) = stops(pal, true, chrome);
                 let end = end.expect("material");
                 assert_ne!(start, end);
-                assert_eq!(start.a, 1.0);
-                assert_eq!(end.a, 1.0);
+                assert!((0.8..1.0).contains(&start.a));
+                assert!((0.8..1.0).contains(&end.a));
             }
-            let (start, end) = stops(pal, true, Chrome::Composer { wallpaper: false });
-            assert!((0.95..1.0).contains(&start.a));
-            assert!((0.95..1.0).contains(&end.expect("material").a));
         }
     }
 
     #[test]
-    fn toolbar_and_composer_keep_readable_text_at_gradient_endpoints() {
+    fn glass_keeps_readable_text_at_gradient_endpoints() {
         use gpui::Rgba;
 
         fn luminance(rgb: Rgba) -> f32 {
@@ -129,9 +203,22 @@ mod tests {
             0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
         }
 
-        for pal in [light_palette(), dark_palette()] {
+        let mut palettes = vec![light_palette(), dark_palette()];
+        for accent in [
+            0x000000, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff, 0x00ffff, 0xff00ff, 0xffff00,
+        ] {
+            let mut dark = dark_palette();
+            dark.accent_rgb = accent;
+            let mut light = light_palette();
+            light.mine = hex(mix_rgb(0xffffff, accent, 0.13));
+            palettes.extend([dark, light]);
+        }
+        for pal in palettes {
             for chrome in [
                 Chrome::Toolbar,
+                Chrome::Sidebar,
+                Chrome::Bubble { mine: false },
+                Chrome::Bubble { mine: true },
                 Chrome::Composer { wallpaper: false },
                 Chrome::Composer { wallpaper: true },
             ] {

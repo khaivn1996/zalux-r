@@ -12,6 +12,7 @@ use crate::app::media_cache;
 
 use crate::api::WALLPAPER_MAX_BYTES as MAX_BYTES;
 const EDGE: u32 = 1600;
+pub(crate) const GLASS_MIN_BLUR: u8 = 14;
 
 struct Photo {
     bytes: Arc<[u8]>,
@@ -165,6 +166,14 @@ impl Picture {
         }
     }
 
+    /// A display-only derivative; callers keep the user's stored effects intact.
+    pub(crate) fn frosted(&self) -> Option<Self> {
+        self.adjust(Effects {
+            blur: self.effects.blur.max(GLASS_MIN_BLUR),
+            ..self.effects
+        })
+    }
+
     pub fn source(&self) -> (&[u8], Effects) {
         (&self.photo.bytes, self.effects)
     }
@@ -200,6 +209,21 @@ mod tests {
         assert_eq!(loaded.image().as_bytes(0), blurred.image().as_bytes(0));
         let restored = loaded.adjust(Effects::default()).unwrap();
         assert_eq!(restored.image().as_bytes(0), original.image().as_bytes(0));
+    }
+
+    #[test]
+    fn frosted_wallpaper_does_not_modify_source_or_original_settings() {
+        let start = Effects { brightness: -15, opacity: 70, blur: 2 };
+        let original = Picture::render(Preset::Tide.svg().into(), start).unwrap();
+        let frosted = original.frosted().unwrap();
+        assert_eq!(original.source(), (Preset::Tide.svg(), start));
+        assert!(original.same_source(&frosted));
+        assert_eq!(frosted.rendered_blur(), GLASS_MIN_BLUR);
+        assert_eq!(frosted.effects.brightness, start.brightness);
+        assert_eq!(frosted.effects.opacity, start.opacity);
+        assert_ne!(frosted.image().as_bytes(0), original.image().as_bytes(0));
+        let strongest = original.adjust(Effects { blur: 16, ..start }).unwrap();
+        assert!(Arc::ptr_eq(&strongest.image(), &strongest.frosted().unwrap().image()));
     }
 
     #[test]

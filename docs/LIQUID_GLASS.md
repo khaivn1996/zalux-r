@@ -1,24 +1,30 @@
-# Liquid Glass (bản thử nghiệm trên fork)
+# Liquid Glass trên fork
 
 Vào **Thiết lập → Chung → Liquid Glass** để bật. Tùy chọn mặc định tắt,
 lưu qua lần mở lại, và đi theo tông Sáng/Tối/Hệ thống. OLED vẫn giữ nền
-đen: hiệu ứng tự tạm ngưng ở chế độ này mà không xóa tùy chọn đã lưu.
+đen: hiệu ứng tự tạm ngưng mà không xóa tùy chọn đã lưu.
 
-Lấy cảm hứng từ [Apple HIG: Materials](https://developer.apple.com/design/human-interface-guidelines/materials):
-tạo sự phân tầng cho điều hướng và thao tác, không phủ hiệu ứng lên bong
-bóng tin nhắn hoặc danh sách hội thoại. Thanh điều hướng trái, đầu hội thoại
-và khung soạn tin có màu chuyển nhẹ; nền khung soạn đặc khi có hình nền chat.
-Đây là vật liệu GPUI đa nền tảng dựa trên gradient, không phải hiệu ứng
-khúc xạ của hệ điều hành Apple. Không thay thanh tiêu đề native trên Windows
-hay macOS và không thêm thư viện hoặc hoạt ảnh.
+Bản này sử dụng nền chuyển sắc xanh–tím phủ toàn khung bên trong ứng dụng,
+với các lớp phủ bán trong ở danh sách hội thoại, bong bóng tin và ô soạn.
+Tin đi giữ màu nhấn; sticker, bình chọn, ảnh độc lập và tin có kiểu chữ riêng
+giữ nguyên cách hiển thị. Khi dùng ảnh nền chat, ứng dụng làm mờ một bản sao
+trên luồng nền, thêm lớp phủ để giữ độ đọc và chỉ giữ kết quả cho ảnh đang dùng.
+Cài đặt ảnh gốc không đổi. Lúc đợi làm mờ, nền chuyển sắc vẫn hiện.
 
-## Kiểm tra trước khi phát hành
+Thiết kế lấy cảm hứng từ [Apple HIG: Materials](https://developer.apple.com/design/human-interface-guidelines/materials).
+Đây là hiệu ứng kính trên nền bên trong Zalux, không chụp desktop, không làm
+mờ từng bong bóng khi cuộn và không đổi thanh tiêu đề Windows. Không thêm
+thư viện, shader hoặc hoạt ảnh.
 
-- Bật/tắt trực tiếp trong app. Mở lại và kiểm tra lựa chọn còn được giữ.
-- Thử Sáng, Tối, Hệ thống và OLED, với cửa sổ rộng/hẹp và mức zoom khác nhau.
-- Dùng hội thoại thử với hình nền sáng và tối. Kiểm tra chữ nhập, con trỏ,
-  viền focus, tệp đính kèm và thao tác ở cả hai phía dưới của khung chat.
-- Xác nhận cuộn, nhập tiếng Việt, kéo thả tệp và điều hướng bàn phím vẫn
-  hoạt động. Kiểm tra thao tác cửa sổ Windows và chế độ tương phản cao.
-- Chạy cổng CI trên các nền tảng, xác nhận hình ảnh trên ứng dụng thật và
-  dùng nhận diện riêng nếu phân phối công khai bản sửa đổi (xem TRADEMARK.md).
+## Kiểm tra bản thử Windows
+
+- Trong một hội thoại với tin đến và tin đi, bật/tắt ở cùng một góc để so sánh
+  nền, bong bóng và ô nhập. Thử ở Sáng, Tối, Hệ thống và OLED, cửa sổ rộng/hẹp.
+- Thử không dùng ảnh nền và dùng ảnh sáng/tối. Đổi nhanh giữa các hội thoại
+  có ảnh khác nhau: ảnh cũ không được lóe lên, và ảnh gốc phải trở lại khi tắt.
+- Thử tin chữ, tin có ảnh kèm chú thích, tin đang gửi, tin lỗi, sticker và
+  bình chọn; kiểm tra nhập tiếng Việt, focus, chọn chữ, cuộn và kéo thả.
+- Thoát hẳn, mở lại và kiểm tra tùy chọn được giữ. Thử trong môi trường
+  Windows cách ly, không dùng chung dữ liệu hoặc phiên đăng nhập đang chạy.
+- Trước khi phát hành công khai, xác nhận giao diện trên ứng dụng thật và
+  hoàn tất nhận diện riêng (xem TRADEMARK.md).

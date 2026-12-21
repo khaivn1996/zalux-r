@@ -73,6 +73,9 @@ pub struct ChatPaneView {
     pinned_expanded: bool,
     last_search_open: bool,
     last_active_tid: Option<String>,
+    // At most one cached derivative and one running wallpaper blur.
+    glass_wallpaper: Option<(crate::app::wallpaper::Picture, Option<crate::app::wallpaper::Picture>)>,
+    glass_wallpaper_busy: bool,
     /// Theo dõi danh sách mục ảo hoá frame trước để `splice` mượt khi chèn tin cũ lên đầu.
     prev_entry_count: usize,
     prev_has_older: bool,
@@ -111,6 +114,56 @@ pub struct ChatPaneView {
 }
 
 impl ChatPaneView {
+    fn frosted_wallpaper(
+        &mut self,
+        active: bool,
+        original: Option<crate::app::wallpaper::Picture>,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::app::wallpaper::Picture> {
+        use crate::app::wallpaper::GLASS_MIN_BLUR;
+
+        let Some(original) = original.filter(|_| active) else {
+            self.glass_wallpaper = None;
+            return None;
+        };
+        if original.rendered_blur() >= GLASS_MIN_BLUR {
+            self.glass_wallpaper = None;
+            return Some(original);
+        }
+        if let Some((source, result)) = &self.glass_wallpaper {
+            if source.same_source(&original) {
+                return result.as_ref().map(|pic| pic.with_effects(original.effects));
+            }
+        }
+        self.glass_wallpaper = None;
+        if !self.glass_wallpaper_busy {
+            self.glass_wallpaper_busy = true;
+            let source = original.clone();
+            cx.spawn(async move |weak, cx| {
+                let result = crate::app::tokio_rt()
+                    .spawn_blocking(move || source.frosted())
+                    .await
+                    .ok()
+                    .flatten();
+                let _ = weak.update(cx, |this, cx| {
+                    this.glass_wallpaper_busy = false;
+                    let s = this.store.read(cx);
+                    let pal = palette(&s.shell_settings.theme);
+                    let still_current = super::theme::liquid_glass::active(
+                        pal,
+                        s.shell_settings.liquid_glass,
+                    ) && s.active.as_deref().and_then(|tid| s.wallpaper.current(tid))
+                        .is_some_and(|p| p.same_source(&original));
+                    if still_current {
+                        this.glass_wallpaper = Some((original, result));
+                    }
+                    cx.notify();
+                });
+            }).detach();
+        }
+        None
+    }
+
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let lang = store.read(cx).lang();
         let placeholder = t(
@@ -303,6 +356,8 @@ impl ChatPaneView {
             pinned_expanded: false,
             last_search_open: false,
             last_active_tid: None,
+            glass_wallpaper: None,
+            glass_wallpaper_busy: false,
             prev_entry_count: 0,
             prev_has_older: false,
             prev_has_greeting: false,
@@ -458,6 +513,7 @@ impl ChatPaneView {
 
         // 1. Trạng thái trống (chưa chọn hội thoại)
         let Some(tid) = active_tid else {
+            self.glass_wallpaper = None;
             let show_open_btn = {
                 let s = self.store.read(cx);
                 s.compact_layout || s.desktop_sidebar_collapsed
@@ -1250,20 +1306,29 @@ impl ChatPaneView {
 
         // Khung nền chung bọc cả danh sách tin nhắn (cắt gọn ở giữa chatbox) và Composer nổi phía trên
         // để hình nền tràn liền mạch xuống tận đáy và tin nhắn khi cuộn trôi chìm mượt vào sau chatbox.
+        let s = self.store.read(cx);
+        let glass = super::theme::liquid_glass::active(pal, s.shell_settings.liquid_glass);
+        let wallpaper = s.wallpaper.current(&tid).cloned();
+        let frosted = self.frosted_wallpaper(glass, wallpaper.clone(), cx);
+        let wallpaper = if glass { frosted } else { wallpaper };
         let chat_canvas = div()
             .relative()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .bg(pal.chat_bg)
+            .when(!glass, |d| d.bg(pal.chat_bg))
             .overflow_hidden()
-            .children(
-                self.store
-                    .read(cx)
-                    .wallpaper
-                    .current(&tid)
-                    .map(super::wallpaper::background),
-            )
+            .children(wallpaper.as_ref().map(super::wallpaper::background))
+            .when(glass && wallpaper.is_some(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(super::theme::liquid_glass::wallpaper_scrim(pal)),
+                )
+            })
             .child(stream_stage)
             .when_some(pinned_bar, |el, bar| {
                 // Thanh ghim nổi tuyệt đối trên mép trên khung nền (nền nằm sau thanh ghim),
@@ -1308,7 +1373,7 @@ impl ChatPaneView {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .bg(pal.chat_bg)
+            .when(!glass, |d| d.bg(pal.chat_bg))
             .flex()
             .flex_col()
             .drag_over::<ExternalPaths>(move |style, _, _, _| {

@@ -1624,6 +1624,10 @@ pub fn render_message_row(
 ) -> AnyElement {
     let lang = store.read(cx).lang();
     let wallpaper = super::wallpaper::visible(store.read(cx));
+    let glass = super::theme::liquid_glass::active(
+        pal,
+        store.read(cx).shell_settings.liquid_glass,
+    );
     match row {
         Row::Day { ts } => {
             let label = fmt_day_sep(*ts, lang);
@@ -1650,7 +1654,7 @@ pub fn render_message_row(
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.muted)
-                        .when(wallpaper, |d| d.bg(pal.surface).text_color(pal.text2))
+                        .when(wallpaper || glass, |d| d.bg(pal.surface).text_color(pal.text2))
                         .child(label),
                 )
                 .into_any_element()
@@ -1667,7 +1671,7 @@ pub fn render_message_row(
                     div()
                         .text_size(px(11.0))
                         .text_color(pal.faint)
-                        .when(wallpaper, |d| {
+                        .when(wallpaper || glass, |d| {
                             d.px(px(8.0)).rounded_full().bg(pal.surface).text_color(pal.text2)
                         })
                         .child(label),
@@ -2048,6 +2052,12 @@ pub fn render_message_row(
                 gpui::transparent_black().into()
             } else if let Some(dc) = decor_cls {
                 decor_bubble_background(dc, pal.is_dark)
+            } else if glass {
+                super::theme::liquid_glass::background(
+                    pal,
+                    true,
+                    super::theme::liquid_glass::Chrome::Bubble { mine: *mine },
+                )
             } else if *mine {
                 pal.mine.into()
             } else if pal.is_dark {
@@ -2066,6 +2076,8 @@ pub fn render_message_row(
                 gpui::transparent_black()
             } else if is_media_only {
                 pal.border
+            } else if glass {
+                super::theme::liquid_glass::rim(pal)
             } else if *mine {
                 pal.mine_border
             } else {
