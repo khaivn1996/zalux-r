@@ -514,11 +514,14 @@ impl ChatPaneView {
         // 1. Trạng thái trống (chưa chọn hội thoại)
         let Some(tid) = active_tid else {
             self.glass_wallpaper = None;
-            let show_open_btn = {
+            let (show_open_btn, glass) = {
                 let s = self.store.read(cx);
-                s.compact_layout || s.desktop_sidebar_collapsed
+                (
+                    s.compact_layout || s.desktop_sidebar_collapsed,
+                    super::theme::liquid_glass::active(pal, s.shell_settings.liquid_glass),
+                )
             };
-            return render_empty_pane(&self.store, show_open_btn, lang, pal);
+            return render_empty_pane(&self.store, show_open_btn, lang, pal, glass);
         };
 
         let is_group = active_thread.as_ref().map(|x| x.group).unwrap_or(false);
@@ -3012,6 +3015,7 @@ fn render_empty_pane(
     compact_layout: bool,
     lang: Lang,
     pal: Palette,
+    glass: bool,
 ) -> AnyElement {
     let logo = media_cache::zalux_logo();
     let logo_el: AnyElement = if let Some(img_arc) = logo {
@@ -3047,7 +3051,7 @@ fn render_empty_pane(
         .flex_1()
         .min_w(px(0.0))
         .h_full()
-        .when(!super::theme::liquid_glass::active(pal, store.read(cx).shell_settings.liquid_glass), |d| d.bg(pal.chat_bg))
+        .when(!glass, |d| d.bg(pal.chat_bg))
         .flex()
         .flex_col()
         .items_center()

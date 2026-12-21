@@ -49,7 +49,7 @@ pub(crate) fn frame_edge(pal: Palette) -> Hsla {
     }
 }
 
-use super::zoom::px;
+use crate::ui::zoom::px;
 use super::{hex, hexa, mix_rgb, Palette};
 
 pub(crate) const LAYOUT_MARGIN: f32 = 16.0;
