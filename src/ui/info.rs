@@ -3685,11 +3685,13 @@ impl Render for InfoPanelView {
             .w(px(info_w))
             .h_full()
             .flex_shrink_0()
-            .bg(super::theme::liquid_glass::background(
-                pal,
-                self.store.read(cx).shell_settings.liquid_glass && !is_overlay,
-                super::theme::liquid_glass::Chrome::Sidebar,
-            ))
+            .bg(if !is_overlay && super::theme::liquid_glass::active(
+                pal, self.store.read(cx).shell_settings.liquid_glass,
+            ) {
+                super::theme::liquid_glass::shared_pane(pal)
+            } else {
+                pal.bg2
+            })
             .border_l_1()
             .border_color(if is_overlay {
                 pal.border_strong

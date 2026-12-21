@@ -3379,7 +3379,7 @@ impl Render for ComposerView {
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
-            .rounded(px(16.0))
+            .rounded(px(if glass { 24.0 } else { 16.0 }))
             .bg(composer_background)
             .border_1()
             .border_color(if is_focused {

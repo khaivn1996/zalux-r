@@ -41,7 +41,7 @@ pub(crate) fn sync(window: &Window, background: Rgba, foreground: Rgba) {
     }
 }
 
-fn use_system_colors() -> bool {
+pub(crate) fn use_system_colors() -> bool {
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()

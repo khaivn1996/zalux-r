@@ -4,20 +4,22 @@ Vào **Thiết lập → Chung → Liquid Glass** để bật. Tùy chọn mặc
 lưu qua lần mở lại, và đi theo tông Sáng/Tối/Hệ thống. OLED vẫn giữ nền
 đen: hiệu ứng tự tạm ngưng mà không xóa tùy chọn đã lưu.
 
-Bản này dùng một hình sóng xanh–tím vẽ bằng SVG chạy liền dưới cả khung ứng dụng,
-với thanh bên trái tách nhẹ và mép khung bo có viền sáng. Danh sách hội thoại,
-đầu chat, panel thông tin khi nằm cạnh chat, bong bóng tin và ô soạn có nền
-bán trong. Chế độ Sáng dùng cùng hình nền với mức màu dịu hơn.
-Tin đi giữ màu nhấn; sticker, bình chọn, ảnh độc lập và tin có kiểu chữ riêng
-giữ nguyên cách hiển thị. Khi dùng ảnh nền chat, ứng dụng làm mờ một bản sao
-trên luồng nền, thêm lớp phủ để giữ độ đọc và chỉ giữ kết quả cho ảnh đang dùng.
-Cài đặt ảnh gốc không đổi. Lúc đợi làm mờ, nền chuyển sắc vẫn hiện.
+Một nền SVG xanh–tím chạy liền dưới ba khối: thanh tiêu đề dạng viên nang,
+rail độc lập, và tấm kính chung của danh sách hội thoại, chat và panel thông tin.
+Cửa sổ hẹp vẫn dùng drawer cho panel thông tin. Tin đi giữ màu nhấn; sticker,
+bình chọn, ảnh độc lập và tin có kiểu chữ riêng giữ cách hiển thị cũ. Ảnh nền chat
+tùy chỉnh vẫn được làm mờ một lần ngoài luồng UI; ảnh và bộ lọc đã lưu không đổi.
 
-Thiết kế lấy cảm hứng từ [Apple HIG: Materials](https://developer.apple.com/design/human-interface-guidelines/materials).
-Đây là hiệu ứng kính trên nền bên trong Zalux, không chụp desktop, không làm
-mờ từng bong bóng khi cuộn. Thanh tiêu đề Windows chỉ đổi màu theo nền,
-không thay các nút và hành vi cửa sổ mặc định. Không thêm
-thư viện, shader hoặc hoạt ảnh.
+Windows chọn kiểu thanh tiêu đề lúc mở cửa sổ chính. Sau khi đổi Liquid Glass,
+**thoát hẳn từ khay hệ thống rồi mở lại** để áp dụng hoặc trở về thanh tiêu đề hệ thống.
+Thanh kính dùng vùng kéo và nút thu nhỏ/phóng to/đóng do GPUI chuyển thành hit-test
+Windows; không thay handler đóng xuống khay. Nếu hệ thống bật tương phản cao lúc
+mở app, Zalux giữ thanh tiêu đề hệ thống. Không áp dụng kiểu thanh tiêu đề mới
+cho cửa sổ lightbox, gọi hoặc chụp ảnh màn hình.
+
+Lấy cảm hứng từ [Apple HIG: Materials](https://developer.apple.com/design/human-interface-guidelines/materials).
+Đây là hiệu ứng kính trong app, không chụp desktop, không blur từng tin khi cuộn.
+Không thêm thư viện, shader hoặc hoạt ảnh.
 
 ## Kiểm tra bản thử Windows
 
@@ -29,7 +31,9 @@ thư viện, shader hoặc hoạt ảnh.
   có ảnh khác nhau: ảnh cũ không được lóe lên, và ảnh gốc phải trở lại khi tắt.
 - Thử tin chữ, tin có ảnh kèm chú thích, tin đang gửi, tin lỗi, sticker và
   bình chọn; kiểm tra nhập tiếng Việt, focus, chọn chữ, cuộn và kéo thả.
-- Thoát hẳn, mở lại và kiểm tra tùy chọn được giữ. Thử trong môi trường
-  Windows cách ly, không dùng chung dữ liệu hoặc phiên đăng nhập đang chạy.
+- Trên Windows cách ly, bật Glass và thoát hẳn từ khay rồi mở lại ở theme Tối.
+  Thử kéo cửa sổ, nhấp đúp vùng kéo, thu nhỏ / phục hồi, kéo đổi kích thước,
+  Snap qua nút phóng to, và đóng về tray. Sau đó thử màn khóa, đăng xuất và
+  mở lại với Windows High Contrast đang bật. Không dùng dữ liệu/phiên đang chạy.
 - Trước khi phát hành công khai, xác nhận giao diện trên ứng dụng thật và
   hoàn tất nhận diện riêng (xem TRADEMARK.md).

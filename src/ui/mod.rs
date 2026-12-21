@@ -155,6 +155,7 @@ pub struct RootShell {
     last_theme: String,
     #[cfg(target_os = "windows")]
     last_caption_theme: (String, bool, bool),
+    glass_caption: bool,
     last_primary: String,
     raw_nav_hovered: bool,
     nav_hovered: bool,
@@ -193,7 +194,12 @@ pub struct RootShell {
 }
 
 impl RootShell {
-    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<AppStore>,
+        glass_caption: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
 
         let sidebar = cx.new(|cx| sidebar::SidebarView::new(store.clone(), window, cx));
@@ -231,10 +237,11 @@ impl RootShell {
             #[cfg(target_os = "windows")]
             {
                 let settings = &this.store.read(cx).shell_settings;
-                if this.last_caption_theme.0 != settings.theme
+                if !this.glass_caption && (
+                    this.last_caption_theme.0 != settings.theme
                     || this.last_caption_theme.1 != settings.oled_dark
                     || this.last_caption_theme.2 != settings.liquid_glass
-                {
+                ) {
                     this.last_caption_theme =
                         (settings.theme.clone(), settings.oled_dark, settings.liquid_glass);
                     sync_native_titlebar(window, &settings.theme, settings.liquid_glass);
@@ -299,7 +306,7 @@ impl RootShell {
             let active = window.is_window_active();
             system::SystemManager::set_window_focused(active);
             #[cfg(target_os = "windows")]
-            if active {
+            if active && !this.glass_caption {
                 // Recheck contrast settings when coming back from Windows Settings.
                 let settings = &this.store.read(cx).shell_settings;
                 sync_native_titlebar(window, &settings.theme, settings.liquid_glass);
@@ -349,7 +356,9 @@ impl RootShell {
             let changed = theme::sync_window_appearance(window.appearance());
             let cur_theme = this.store.read(cx).shell_settings.theme.clone();
             #[cfg(target_os = "windows")]
-            sync_native_titlebar(window, &cur_theme, this.store.read(cx).shell_settings.liquid_glass);
+            if !this.glass_caption {
+                sync_native_titlebar(window, &cur_theme, this.store.read(cx).shell_settings.liquid_glass);
+            }
             if changed && cur_theme.eq_ignore_ascii_case("system") {
                 theme::sync_gpui_component_theme(&cur_theme, Some(window), cx);
                 cx.notify();
@@ -372,7 +381,9 @@ impl RootShell {
         #[cfg(target_os = "windows")]
         let last_caption_theme = {
             let settings = &store.read(cx).shell_settings;
-            sync_native_titlebar(window, &initial_theme, settings.liquid_glass);
+            if !glass_caption {
+                sync_native_titlebar(window, &initial_theme, settings.liquid_glass);
+            }
             (initial_theme.clone(), settings.oled_dark, settings.liquid_glass)
         };
 
@@ -412,6 +423,7 @@ impl RootShell {
             prev_group_open: false,
             #[cfg(target_os = "windows")]
             last_caption_theme,
+            glass_caption,
             last_theme: initial_theme,
             last_primary: initial_primary,
             raw_nav_hovered: false,
@@ -1283,6 +1295,12 @@ fn render_mobile_contacts_tabs(
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn use_glass_caption(theme_name: &str, enabled: bool) -> bool {
+    theme::liquid_glass::active(theme::palette(theme_name), enabled)
+        && !system::window_caption::use_system_colors()
+}
+
+#[cfg(target_os = "windows")]
 fn sync_native_titlebar(window: &Window, theme_name: &str, glass: bool) {
     let pal = theme::palette(theme_name);
     let caption = theme::liquid_glass::caption(pal, glass);
@@ -1409,6 +1427,111 @@ fn render_csd_titlebar(
                     Box::new(|window, _| window.remove_window()),
                 )),
         )
+        .into_any_element()
+}
+
+/// Windows owns movement, hit-testing, native sizing and caption commands.
+#[cfg(target_os = "windows")]
+fn render_glass_caption(
+    label: &'static str,
+    pal: theme::Palette,
+    glass: bool,
+    is_maximized: bool,
+) -> gpui::AnyElement {
+    use gpui::WindowControlArea;
+    let high_contrast = system::window_caption::use_system_colors();
+    let glass = glass && !high_contrast;
+    let fg = if high_contrast {
+        theme::hex(0xffffff)
+    } else {
+        pal.text
+    };
+    let color = if high_contrast {
+        theme::hex(0x000000).into()
+    } else {
+        theme::liquid_glass::caption_material(pal, glass)
+    };
+    let button = |id: &'static str, icon: &'static str, area: WindowControlArea, close: bool| {
+        div()
+            .id(id)
+            .window_control_area(area)
+            .w(px(44.0))
+            .h_full()
+            .rounded(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |d| {
+                if close {
+                    d.bg(pal.danger).text_color(theme::hex(0xffffff))
+                } else {
+                    d.bg(pal.hover_subtle)
+                }
+            })
+            .text_size(px(15.0))
+            .child(icon)
+    };
+    let mut brand = div()
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .pl(px(12.0))
+        .pr(px(8.0));
+    if let Some(logo) = crate::app::media_cache::zalux_logo() {
+        brand = brand.child(
+            gpui::img(gpui::ImageSource::Render(logo))
+                .size(px(17.0))
+                .rounded(px(5.0))
+                .object_fit(gpui::ObjectFit::Cover),
+        );
+    }
+    let brand = brand.child("Zalux");
+    div()
+        .id("zalux-windows-glass-caption")
+        .h(px(38.0))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .relative()
+        .text_color(fg)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_size(px(13.0))
+        .bg(color)
+        .when(glass, |d| {
+            d.mx(px(theme::liquid_glass::LAYOUT_MARGIN))
+                .mt(px(12.0))
+                .rounded(px(14.0))
+                .border_1()
+                .border_color(theme::liquid_glass::frame_edge(pal))
+        })
+        .child(
+            div()
+                .window_control_area(WindowControlArea::Drag)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(brand),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(label),
+        )
+        .child(button("glass-caption-min", "−", WindowControlArea::Min, false))
+        .child(button(
+            "glass-caption-max",
+            if is_maximized { "❐" } else { "□" },
+            WindowControlArea::Max,
+            false,
+        ))
+        .child(button("glass-caption-close", "×", WindowControlArea::Close, true))
         .into_any_element()
 }
 
@@ -1665,7 +1788,23 @@ impl Render for RootShell {
                 self.last_window_title = "Zalux".to_string();
                 window.set_window_title("Zalux");
             }
-            return app_lock::render(&self.store, &self.focus_handle, window, cx);
+            let lock = app_lock::render(&self.store, &self.focus_handle, window, cx);
+            #[cfg(target_os = "windows")]
+            if self.glass_caption {
+                return div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(render_glass_caption(
+                        "",
+                        theme::palette(&theme_name),
+                        false,
+                        window.is_maximized(),
+                    ))
+                    .child(div().flex_1().min_h_0().child(lock))
+                    .into_any_element();
+            }
+            return lock;
         }
 
         let title = if logged_in && !me_name.is_empty() {
@@ -1680,7 +1819,8 @@ impl Render for RootShell {
 
         let pal = theme::palette(&theme_name);
         let emoji_fallbacks = theme::emoji_font_fallbacks();
-        let needs_csd = matches!(window.window_decorations(), gpui::Decorations::Client { .. });
+        let needs_csd = !self.glass_caption
+            && matches!(window.window_decorations(), gpui::Decorations::Client { .. });
 
         if !logged_in {
             let mut login_root = div()
@@ -1705,6 +1845,17 @@ impl Render for RootShell {
                 .when(!toast.is_empty(), |d| {
                     d.child(common::toast_banner(&toast, toast_error, pal))
                 });
+            #[cfg(target_os = "windows")]
+            if self.glass_caption {
+                // Put the window controls first even after logout.
+                login_root = div()
+                    .id("zalux-login-with-glass-caption")
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(render_glass_caption("", pal, false, window.is_maximized()))
+                    .child(div().flex_1().min_h_0().child(login_root));
+            }
             if needs_csd && !window.is_maximized() {
                 login_root = append_csd_resize_handles(login_root);
             }
@@ -1745,7 +1896,17 @@ impl Render for RootShell {
         let call_bar = call::render_call_bar(&self.store, window, cx);
 
         let has_call_bar = call_bar.is_some();
-        let stage_h_f32 = (vh as f32 - if needs_csd { 34.0 } else { 0.0 } - if has_call_bar { 44.0 } else { 0.0 }).max(320.0);
+        let glass = theme::liquid_glass::active(pal, self.store.read(cx).shell_settings.liquid_glass);
+        let caption_h = if self.glass_caption {
+            if glass { 50.0 } else { 38.0 }
+        } else if needs_csd {
+            34.0
+        } else {
+            0.0
+        };
+        let stage_h_f32 = (vh as f32 - caption_h
+            - if glass && !is_mobile { 28.0 } else { 0.0 }
+            - if has_call_bar { 44.0 } else { 0.0 }).max(320.0);
         self.last_stage_h = stage_h_f32;
         let effective_collapsed = is_compact || desktop_sidebar_collapsed;
         if !effective_collapsed && self.floating_slide_progress > 0.002 {
@@ -1767,7 +1928,6 @@ impl Render for RootShell {
         if want_floating != (self.floating_slide_target > 0.5) {
             self.start_floating_slide(want_floating, cx);
         }
-        let glass = theme::liquid_glass::active(pal, self.store.read(cx).shell_settings.liquid_glass);
         let mut root = div()
             .id("zalux-root-shell")
             .track_focus(&self.focus_handle)
@@ -1821,6 +1981,16 @@ impl Render for RootShell {
             ));
         }
 
+        #[cfg(target_os = "windows")]
+        if self.glass_caption {
+            root = root.child(render_glass_caption(
+                crate::i18n::t(self.store.read(cx).lang(), "Tin nhắn", "Messages"),
+                pal,
+                glass,
+                window.is_maximized(),
+            ));
+        }
+
         if let Some(bar) = call_bar {
             root = root.child(bar);
         }
@@ -1849,11 +2019,15 @@ impl Render for RootShell {
             .min_w(px(0.0))
             .overflow_hidden()
             .when(glass && !is_mobile, |d| {
-                d.mx(px(12.0))
-                    .my(px(10.0))
-                    .rounded(px(17.0))
-                    .border_1()
-                    .border_color(theme::liquid_glass::frame_edge(pal))
+                let left = if show_docked_nav {
+                    theme::liquid_glass::content_left(nav_panel_w, dock_p)
+                } else {
+                    0.0
+                };
+                d.mx(px(theme::liquid_glass::LAYOUT_MARGIN))
+                    .mt(px(12.0))
+                    .mb(px(16.0))
+                    .child(theme::liquid_glass::content_frame(pal, left))
             });
 
         if show_docked_nav {
@@ -1917,7 +2091,12 @@ impl Render for RootShell {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .overflow_hidden();
+            .overflow_hidden()
+            .when(glass && !is_mobile, |d| {
+                let radius = px(theme::liquid_glass::PANEL_RADIUS);
+                d.rounded_tr(radius).rounded_br(radius)
+                    .when(!show_docked_nav, |d| d.rounded_tl(radius).rounded_bl(radius))
+            });
 
         if rail_tab == 1 {
             main_stage = main_stage.child(
@@ -2603,10 +2782,13 @@ impl Render for RootShell {
             } else {
                 nav_visually_open
             };
-            let top_px = (if needs_csd { 34.0 } else { 0.0 })
+            let frame_offset = if glass && !is_mobile { 12.0 } else { 0.0 };
+            let top_px = caption_h + frame_offset
                 + (if has_call_bar { 42.0 } else { 0.0 })
                 + 90.0;
-            let left_px = if is_mobile { 10.0 } else { 64.0 + 10.0 };
+            let left_px = if is_mobile { 10.0 } else {
+                64.0 + 10.0 + if glass { theme::liquid_glass::LAYOUT_MARGIN } else { 0.0 }
+            };
             if sidebar_visible {
                 if let Some(ov) = sidebar::render_side_filter_overlay(
                     &self.store,

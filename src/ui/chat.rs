@@ -3047,7 +3047,7 @@ fn render_empty_pane(
         .flex_1()
         .min_w(px(0.0))
         .h_full()
-        .bg(pal.chat_bg)
+        .when(!super::theme::liquid_glass::active(pal, store.read(cx).shell_settings.liquid_glass), |d| d.bg(pal.chat_bg))
         .flex()
         .flex_col()
         .items_center()

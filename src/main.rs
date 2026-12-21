@@ -115,10 +115,20 @@ fn open_main_window(
         "Zalux".to_string()
     };
 
+    #[cfg(target_os = "windows")]
+    let glass_caption = {
+        let settings = &store.read(cx).shell_settings;
+        ui::use_glass_caption(&settings.theme, settings.liquid_glass)
+            && !selftest::is_headless_self_test()
+    };
+    #[cfg(not(target_os = "windows"))]
+    let glass_caption = false;
+
     let opts = WindowOptions {
         window_bounds: Some(window_bounds),
         titlebar: Some(TitlebarOptions {
             title: Some(initial_title.into()),
+            appears_transparent: glass_caption,
             ..Default::default()
         }),
         focus: !selftest::is_headless_self_test(),
@@ -151,7 +161,7 @@ fn open_main_window(
             }
             true
         });
-        let shell = cx.new(|cx| ui::RootShell::new(store_win, window, cx));
+        let shell = cx.new(|cx| ui::RootShell::new(store_win, glass_caption, window, cx));
         cx.new(|cx| Root::new(shell, window, cx))
     });
 

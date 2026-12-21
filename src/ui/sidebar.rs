@@ -5566,16 +5566,28 @@ impl Render for SidebarView {
         let is_mobile = effective_vw > 100.0 && effective_vw < crate::ui::MOBILE_BP;
         let sidebar_w = compute_sidebar_width(compact_layout, effective_vw);
 
+        let state = self.store.read(cx);
+        let settings = &state.shell_settings;
+        let shared_frame = super::theme::liquid_glass::active(pal, settings.liquid_glass)
+            && !is_mobile && !compact_layout && !state.desktop_sidebar_collapsed;
         let mut root = div()
             .id("main-sidebar")
             .w(px(sidebar_w))
             .h_full()
             .flex_shrink_0()
-            .bg(super::theme::liquid_glass::background(
-                pal,
-                self.store.read(cx).shell_settings.liquid_glass,
-                super::theme::liquid_glass::Chrome::Sidebar,
-            ))
+            .bg(if shared_frame {
+                super::theme::liquid_glass::shared_pane(pal).into()
+            } else {
+                super::theme::liquid_glass::background(
+                    pal,
+                    settings.liquid_glass,
+                    super::theme::liquid_glass::Chrome::Sidebar,
+                )
+            })
+            .when(shared_frame, |d| {
+                let r = px(super::theme::liquid_glass::PANEL_RADIUS);
+                d.rounded_tl(r).rounded_bl(r)
+            })
             .when(!is_mobile, |d| {
                 d.border_r_1().border_color(if compact_layout {
                     pal.border_strong

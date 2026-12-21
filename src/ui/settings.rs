@@ -2839,8 +2839,8 @@ impl SettingsModalView {
                 "Liquid Glass",
                 t(
                     lang,
-                    "Nền sóng xanh–tím và các khung kính. Tự tạm ngưng ở OLED.",
-                    "A blue-violet wave backdrop and glass panels. Paused in OLED.",
+                    "Nền sóng và khung kính. Trên Windows, thoát hẳn rồi mở lại để áp dụng thanh tiêu đề. Không dùng ở OLED.",
+                    "Wave backdrop and glass panels. On Windows, restart Zalux to apply the title bar. Off in OLED.",
                 ),
                 cfg.liquid_glass,
                 false,

@@ -33,6 +33,14 @@ pub(crate) fn caption(pal: Palette, enabled: bool) -> Hsla {
     }
 }
 
+pub(crate) fn shared_pane(pal: Palette) -> Hsla {
+    if pal.is_dark {
+        hexa(0x0c1831, 0.59)
+    } else {
+        hexa(0xf4f8ff, 0.54)
+    }
+}
+
 pub(crate) fn frame_edge(pal: Palette) -> Hsla {
     if pal.is_dark {
         hexa(0xc0ddff, 0.41)
@@ -41,7 +49,57 @@ pub(crate) fn frame_edge(pal: Palette) -> Hsla {
     }
 }
 
+use super::zoom::px;
 use super::{hex, hexa, mix_rgb, Palette};
+
+pub(crate) const LAYOUT_MARGIN: f32 = 16.0;
+pub(crate) const RAIL_OUTER_WIDTH: f32 = 64.0;
+pub(crate) const PANEL_RADIUS: f32 = 19.0;
+
+/// Keep the frame boundary attached to the first visible sidebar pixel
+/// while the existing dock transition slides the sidebar and rail together.
+pub(crate) fn content_left(nav_width: f32, dock_progress: f32) -> f32 {
+    (RAIL_OUTER_WIDTH - nav_width * (1.0 - dock_progress.clamp(0.0, 1.0))).max(0.0)
+}
+
+pub(crate) fn content_frame(pal: Palette, left: f32) -> Div {
+    let (start, end) = if pal.is_dark {
+        (hexa(0x5b80ab, 0.32), hexa(0x262c53, 0.30))
+    } else {
+        (hexa(0xffffff, 0.58), hexa(0xe8ebff, 0.40))
+    };
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .right_0()
+        .left(px(left))
+        .rounded(px(PANEL_RADIUS))
+        .border_1()
+        .border_color(frame_edge(pal))
+        .bg(linear_gradient(
+            148.0,
+            linear_color_stop(start, 0.0),
+            linear_color_stop(end, 1.0),
+        ))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn caption_material(pal: Palette, glass: bool) -> Background {
+    if !glass {
+        return pal.bg2.into();
+    }
+    let (start, end) = if pal.is_dark {
+        (hexa(0x7c9abb, 0.55), hexa(0x407b9d, 0.53))
+    } else {
+        (hexa(0xffffff, 0.86), hexa(0xe6f0ff, 0.81))
+    };
+    linear_gradient(
+        95.0,
+        linear_color_stop(start, 0.0),
+        linear_color_stop(end, 1.0),
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Chrome {
@@ -286,6 +344,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shared_pane_does_not_extend_under_the_separate_rail() {
+        let width = 384.0;
+        assert_eq!(content_left(width, 1.0), RAIL_OUTER_WIDTH);
+        assert_eq!(content_left(width, 0.0), 0.0);
+        assert_eq!(content_left(width, 0.5), 0.0);
+        assert!((content_left(width, 0.95) - 44.8).abs() < 0.01);
     }
 
     #[test]
