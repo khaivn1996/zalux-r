@@ -1287,7 +1287,12 @@ fn sync_native_titlebar(window: &Window, theme_name: &str) {
 /// Thanh tiêu đề + vùng kéo đổi kích thước dự phòng (Client-Side Decorations)
 /// chỉ hiển thị khi compositor Wayland (ví dụ GNOME/Mutter trên Ubuntu 26) từ chối
 /// Server-Side Decorations (`Decorations::Client`). Không bao giờ hiện trên Windows/macOS/KDE/X11.
-fn render_csd_titlebar(title: &str, pal: theme::Palette, window: &Window) -> gpui::AnyElement {
+fn render_csd_titlebar(
+    title: &str,
+    pal: theme::Palette,
+    glass: bool,
+    window: &Window,
+) -> gpui::AnyElement {
     let is_max = window.is_maximized();
     let logo_el = if let Some(logo) = crate::app::media_cache::zalux_logo() {
         gpui::img(gpui::ImageSource::Render(logo))
@@ -1340,7 +1345,11 @@ fn render_csd_titlebar(title: &str, pal: theme::Palette, window: &Window) -> gpu
         .h(px(34.0))
         .flex_shrink_0()
         .px(px(10.0))
-        .bg(pal.bg2)
+        .bg(theme::liquid_glass::background(
+            pal,
+            glass,
+            theme::liquid_glass::Chrome::Toolbar,
+        ))
         .border_b_1()
         .border_color(pal.border)
         .flex()
@@ -1680,7 +1689,7 @@ impl Render for RootShell {
                 .font_family(theme::current_ui_font_family())
                 .bg(pal.bg)
                 .text_color(pal.text)
-                .when(needs_csd, |d| d.child(render_csd_titlebar(&title, pal, window)))
+                .when(needs_csd, |d| d.child(render_csd_titlebar(&title, pal, false, window)))
                 .child(
                     div()
                         .flex_1()
@@ -1793,7 +1802,12 @@ impl Render for RootShell {
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
 
         if needs_csd {
-            root = root.child(render_csd_titlebar(&title, pal, window));
+            root = root.child(render_csd_titlebar(
+                &title,
+                pal,
+                self.store.read(cx).shell_settings.liquid_glass,
+                window,
+            ));
         }
 
         if let Some(bar) = call_bar {

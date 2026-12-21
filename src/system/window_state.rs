@@ -336,6 +336,8 @@ pub struct ShellSettings {
     pub theme: String,
     /// Nền đen tuyệt đối khi giao diện hiện tại là tối.
     pub oled_dark: bool,
+    /// Vật liệu kính tùy chọn cho thanh điều hướng và khung soạn tin.
+    pub liquid_glass: bool,
     /// Ngôn ngữ hiển thị: `"vi"` | `"en"`.
     pub lang: String,
     /// Tỷ lệ hiển thị toàn bộ giao diện (%).
@@ -452,6 +454,7 @@ impl Default for ShellSettings {
         Self {
             theme: "dark".into(),
             oled_dark: false,
+            liquid_glass: false,
             lang: "vi".into(),
             ui_zoom: Self::DEFAULT_ZOOM,
             font_family: "system".into(),
@@ -529,6 +532,7 @@ impl ShellSettings {
         for (k, v) in obj {
             match k.as_str() {
                 "oled_dark"
+                | "liquid_glass"
                 | "send_on_enter"
                 | "notifications"
                 | "notify_hide_preview"
@@ -555,6 +559,7 @@ impl ShellSettings {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
                         "oled_dark" => out.oled_dark = b,
+                        "liquid_glass" => out.liquid_glass = b,
                         "send_on_enter" => out.send_on_enter = b,
                         "notifications" => out.notifications = b,
                         "notify_hide_preview" => out.notify_hide_preview = b,
@@ -1442,6 +1447,7 @@ mod tests {
         let s = ShellSettings {
             theme: "light".into(),
             oled_dark: false,
+            liquid_glass: true,
             lang: "en".into(),
             ui_zoom: 135,
             font_family: "inter".into(),
@@ -1499,7 +1505,8 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 44);
+        assert_eq!(obj.len(), 45);
+        assert_eq!(v["liquid_glass"], true);
         // 5 trường mới (S5) serialize/deserialize chuẩn.
         assert_eq!(v["screenshot_default_send"], false);
         assert_eq!(v["screenshot_show_loupe"], false);
@@ -1565,6 +1572,26 @@ mod tests {
         assert_eq!(reset.font_family, "system");
         assert_eq!(reset.ui_zoom, 175);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn liquid_glass_is_opt_in_and_independent_of_theme() {
+        let legacy: ShellSettings = serde_json::from_str(r#"{"theme":"system","oled_dark":true}"#)
+            .expect("legacy settings");
+        assert!(!legacy.liquid_glass);
+        let enabled = legacy.merged_with_patch(&serde_json::json!({"liquid_glass": true}));
+        assert!(enabled.liquid_glass);
+        assert!(enabled.oled_dark);
+        assert_eq!(enabled.theme, "system");
+        let roundtrip: ShellSettings =
+            serde_json::from_value(serde_json::to_value(&enabled).unwrap()).unwrap();
+        assert_eq!(roundtrip, enabled);
+        assert_eq!(
+            enabled.merged_with_patch(&serde_json::json!({"liquid_glass": "true"})),
+            enabled
+        );
+        let restored = enabled.merged_with_patch(&serde_json::json!({"liquid_glass": false}));
+        assert_eq!(restored, legacy);
     }
 
     #[test]

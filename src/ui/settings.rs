@@ -2714,6 +2714,7 @@ impl SettingsModalView {
         let st_th_light = self.store.clone();
         let st_th_sys = self.store.clone();
         let st_wallpaper = self.store.clone();
+        let st_glass = self.store.clone();
         let st_lang_vi = self.store.clone();
         let st_lang_en = self.store.clone();
         let st_enter = self.store.clone();
@@ -2831,6 +2832,28 @@ impl SettingsModalView {
                         },
                     ),
                 ],
+            ))
+            .child(grouped_toggle_row(
+                "set-liquid-glass",
+                IconKind::Sparkles,
+                "Liquid Glass",
+                t(
+                    lang,
+                    "Hiệu ứng kính cho thanh điều hướng và khung soạn tin. Tự tạm ngưng ở OLED.",
+                    "Glass styling for navigation and the composer. Paused in OLED.",
+                ),
+                cfg.liquid_glass,
+                false,
+                true,
+                pal,
+                move |next, window, cx| {
+                    apply_shell_patch(
+                        &st_glass,
+                        json!({ "liquid_glass": next }),
+                        Some(window),
+                        cx,
+                    );
+                },
             ))
             // 3. Hình nền chung: 1 hàng chọn nhanh (Mặc định gạch chéo + 5 mẫu SVG) + nút Chi tiết
             .child({

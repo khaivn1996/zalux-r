@@ -1694,7 +1694,11 @@ impl ChatPaneView {
             .w_full()
             .flex_shrink_0()
             .px(px(14.0))
-            .bg(pal.bg2)
+            .bg(super::theme::liquid_glass::background(
+                pal,
+                self.store.read(cx).shell_settings.liquid_glass,
+                super::theme::liquid_glass::Chrome::Toolbar,
+            ))
             .border_b_1()
             .border_color(pal.line_soft)
             .flex()
