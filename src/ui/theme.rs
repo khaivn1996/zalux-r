@@ -4,6 +4,7 @@
 //! cùng với đồng bộ `gpui_component::ThemeMode`.
 
 pub(crate) mod custom_font;
+pub(super) mod liquid_glass;
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};

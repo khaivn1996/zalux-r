@@ -3361,6 +3361,15 @@ impl Render for ComposerView {
             root = root.child(self.render_attachments_strip(&pending_att, lang, pal, cx));
         }
 
+        let store = self.store.read(cx);
+        let composer_glass = super::theme::liquid_glass::Chrome::Composer {
+            wallpaper: super::wallpaper::visible(store),
+        };
+        let composer_background = super::theme::liquid_glass::background(
+            pal,
+            store.shell_settings.liquid_glass,
+            composer_glass,
+        );
         // Vỏ 2 tầng nổi (floating card) trên nền đồng màu `pal.chat_bg`, viền sáng + glow khi focus:
         let mut shell = div()
             .id("composer-shell")
@@ -3370,11 +3379,7 @@ impl Render for ComposerView {
             .flex()
             .flex_col()
             .rounded(px(16.0))
-            .bg(if super::wallpaper::visible(self.store.read(cx)) {
-                gpui::Hsla { a: 1.0, ..pal.composer_bg }
-            } else {
-                pal.composer_bg
-            })
+            .bg(composer_background)
             .border_1()
             .border_color(if is_focused {
                 if pal.is_dark {

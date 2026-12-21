@@ -217,6 +217,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         update_ready,
         update_version,
         cloud_active,
+        liquid_glass,
     ) = {
         let s = store.read(cx);
         let pal = palette(&s.shell_settings.theme);
@@ -254,6 +255,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             update_ready,
             update_version,
             cloud_active,
+            s.shell_settings.liquid_glass,
         )
     };
 
@@ -613,7 +615,11 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .w(px(64.0))
         .h_full()
         .flex_shrink_0()
-        .bg(pal.rail)
+        .bg(super::theme::liquid_glass::background(
+            pal,
+            liquid_glass,
+            super::theme::liquid_glass::Chrome::Rail,
+        ))
         .border_r_1()
         .border_color(pal.line_soft)
         .flex()
