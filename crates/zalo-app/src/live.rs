@@ -728,6 +728,37 @@ enum MsgBucket {
     Page,
 }
 
+/// cmd 521/subCmd 0 là push tin nhóm live (groupMsgs), không phải queue 511.
+/// Giữ cách xử lý replay cũ nếu frame vẫn mang dấu hiệu phản hồi phân trang.
+fn is_live_group_message_frame(ws_cmd: u64, v: &Value, data: &Value) -> bool {
+    if ws_cmd != 521 || v.get("subCmd").and_then(Value::as_u64) != Some(0) {
+        return false;
+    }
+    let queue_request = [
+        data.get("req_id"),
+        data.get("reqId"),
+        v.get("req_id"),
+        v.get("reqId"),
+    ]
+    .into_iter()
+    .any(|id| !id_str(id).trim().is_empty());
+    let queue_status = data
+        .get("queueStatus")
+        .and_then(Value::as_object)
+        .is_some_and(|q| !q.is_empty());
+    let more = match data.get("more") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => matches!(s.trim(), "1" | "true"),
+        _ => false,
+    };
+    // Trang cuối cũng có thể có more=0 và lastActionId nhưng thiếu reqId.
+    let paged = more
+        || (data.get("more").is_some()
+            && !id_str(data.get("lastActionId")).trim().is_empty());
+    !(queue_request || queue_status || paged)
+}
+
 /// Chuyển push WS thành sự kiện chat (tin mới, đã giao, đã xem, đang nhập).
 fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     // Debug push thô: ZALUX_WS_DEBUG=1 → in shape event (cmd, keys, số lượng)
@@ -819,6 +850,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
 
     // Sự kiện thay đổi bạn bè realtime qua WS (cmd 617 / controls friend_add / friend_accept / friend_remove).
     let ws_cmd = v.get("cmd").and_then(|x| x.as_u64()).unwrap_or(0);
+    let live_group_frame = is_live_group_message_frame(ws_cmd, v, data);
     if ws_cmd == 617 {
         core.emit("friends-changed", json!({ "source": "ws_617" }));
     }
@@ -1555,10 +1587,11 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             if !inserted {
                 continue;
             }
-            // Hàng đợi offline (1-1 `510`, nhóm `511`, OA `512..=529`): tin
-            // replay lúc khởi động đã được xử lý ở thiết bị khác — UI không
-            // được bắn desktop notification/âm báo cho các tin này (#197).
-            let is_offline_replay = (510..=529).contains(&ws_cmd);
+            // Hàng đợi offline (1-1 510, nhóm 511, OA/biến thể 512..=529):
+            // không bắn desktop notification/âm báo khi replay (#197).
+            // Ngoại lệ: groupMsgs trong push live 521/0 (#264), không phải queue.
+            let is_offline_replay = (510..=529).contains(&ws_cmd)
+                && !(live_group_frame && force_group);
             let unread_bumped = if !mine {
                 // Tin chưa đọc cục bộ: tăng bộ đếm registry (tin sau mốc đọc
                 // mới tính — `bump_unread` tự guard theo `last_seen_ts`), để
@@ -3060,6 +3093,91 @@ mod tests {
             1,
             "replay tin cũ của mình không được xoá unread của tin đối phương mới hơn"
         );
+    }
+
+    #[test]
+    fn live_group_message_521_is_not_offline_replay() {
+        let (core, mut rx, _dir) = core_with_events();
+        let group = "group_flags";
+        let ts = 1_700_000_100_000;
+        let mk = |cmd: u64, sub: u8, bucket: &str, mid: &str, ts: i64| {
+            let to = if bucket == "groupMsgs" { group } else { "me1" };
+            json!({
+                "cmd": cmd,
+                "subCmd": sub,
+                "data": { (bucket): [{
+                    "uidFrom": "friend_flags", "idTo": to, "msgType": "webchat",
+                    "dName": "Thành viên", "content": "Tin thử nghiệm",
+                    "msgId": mid, "cliMsgId": format!("c_{mid}"), "ts": ts,
+                }]}
+            })
+        };
+
+        let live = mk(521, 0, "groupMsgs", "g_live_1", ts);
+        dispatch_chat(&core, "me1", &live);
+        let (event, payload) = rx.try_recv().expect("tin nhóm live phải emit chat-event");
+        assert_eq!(event, "chat-event");
+        assert_eq!(payload["type"], "message");
+        assert_eq!(payload["thread_id"], group);
+        assert_eq!(payload["is_group"], true);
+        assert_eq!(payload["from"], "them");
+        assert_eq!(payload["replay"], false, "cmd 521/sub0 là tin nhóm live");
+        assert_eq!(payload["already_seen"], false);
+        dispatch_chat(&core, "me1", &live);
+        assert!(rx.try_recv().is_err(), "không emit lại cùng một tin");
+
+        // Các opcode queue offline của 1-1, nhóm, OA/biến thể khác giữ nguyên replay.
+        for (i, (cmd, sub, bucket)) in [
+            (510, 1, "msgs"),
+            (511, 1, "groupMsgs"),
+            (516, 0, "pageMsgs"),
+            (521, 1, "groupMsgs"),
+            (521, 0, "pageMsgs"),
+        ].into_iter().enumerate() {
+            dispatch_chat(&core, "me1", &mk(
+                cmd, sub, bucket, &format!("replay_{i}"), ts + 10 + i as i64,
+            ));
+            let (_, payload) = rx.try_recv().expect("tin replay vẫn phải emit cho UI");
+            assert_eq!(payload["replay"], true, "cmd={cmd} sub={sub} bucket={bucket}");
+        }
+
+        // Response có dấu hiệu hàng đợi không được bật thông báo dù cmd/sub giống push live.
+        let mut by_req_id = mk(521, 0, "groupMsgs", "queued_req", ts + 20);
+        by_req_id["data"]["reqId"] = json!("req_7");
+        let mut by_queue_status = mk(521, 0, "groupMsgs", "queued_status", ts + 21);
+        by_queue_status["data"]["queueStatus"] = json!({"521_0": {"lastId": "123"}});
+        let mut by_more = mk(521, 0, "groupMsgs", "queued_more", ts + 22);
+        by_more["data"]["more"] = json!(1);
+        let mut last_page = mk(521, 0, "groupMsgs", "queued_last", ts + 23);
+        last_page["data"]["more"] = json!(0);
+        last_page["data"]["lastActionId"] = json!("124");
+        let mut by_root_req_id = mk(521, 0, "groupMsgs", "queued_root", ts + 24);
+        by_root_req_id["req_id"] = json!("req_8");
+        for frame in [by_req_id, by_queue_status, by_more, last_page, by_root_req_id] {
+            dispatch_chat(&core, "me1", &frame);
+            let (_, payload) = rx.try_recv().expect("queue response vẫn lưu");
+            assert_eq!(payload["replay"], true);
+        }
+
+        // Tin riêng live không bị thay đổi.
+        dispatch_chat(&core, "me1", &mk(501, 0, "msgs", "direct_live", ts + 30));
+        let (_, payload) = rx.try_recv().unwrap();
+        assert_eq!(payload["is_group"], false);
+        assert_eq!(payload["replay"], false);
+
+        // Mốc đã đọc và tin tự gửi vẫn giữ nguyên cờ bảo vệ dùng bởi bộ lọc UI.
+        core.db.mark_thread_read(group);
+        dispatch_chat(&core, "me1", &mk(521, 0, "groupMsgs", "g_seen", ts + 5));
+        let (_, payload) = rx.try_recv().unwrap();
+        assert_eq!(payload["replay"], false);
+        assert_eq!(payload["already_seen"], true);
+
+        let mut own = mk(521, 0, "groupMsgs", "g_own", ts + 40);
+        own["data"]["groupMsgs"][0]["uidFrom"] = json!("0");
+        dispatch_chat(&core, "me1", &own);
+        let (_, payload) = rx.try_recv().unwrap();
+        assert_eq!(payload["from"], "me");
+        assert_eq!(payload["replay"], false);
     }
 
     #[test]

@@ -1897,7 +1897,7 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
 
 /// Có bắn desktop notification/âm báo cho tin nhắn đến này không (#197):
 /// chỉ khi là tin CỦA NGƯỜI KHÁC, app không khoá, không phải offline replay
-/// (WS `cmd 510..=529`), chưa được đọc ở thiết bị khác (`already_seen`), và
+/// (cờ `replay` từ backend), chưa được đọc ở thiết bị khác (`already_seen`), và
 /// là tin mới nhất của hội thoại. Tin replay/đã xem vẫn lưu DB + cập nhật
 /// danh sách/unread cục bộ như cũ, chỉ không spam thông báo lúc khởi động.
 pub(crate) fn should_notify_incoming_message(
@@ -3794,7 +3794,7 @@ mod should_notify_incoming_message_tests {
         assert!(!should_notify_incoming_message(true, false, false, false, true));
         // App đang khoá.
         assert!(!should_notify_incoming_message(false, true, false, false, true));
-        // Offline replay (cmd 510..=529) lúc khởi động.
+        // Offline replay (vd. queue cmd 510/511) lúc khởi động.
         assert!(!should_notify_incoming_message(false, false, true, false, true));
         // Đã đọc trên thiết bị khác.
         assert!(!should_notify_incoming_message(false, false, false, true, true));
