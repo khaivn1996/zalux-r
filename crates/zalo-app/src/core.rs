@@ -416,8 +416,10 @@ impl AppCore {
         if let Ok(mut st) = Self::lock(&self.live_state) {
             st.next_gen += 1;
             st.running_gen = None;
+            // Cùng thứ tự khoá như set_ws_out_for_live: listener mới không
+            // được gắn channel rồi bị stop_live cũ xoá mất.
+            self.clear_ws_out();
         }
-        self.clear_ws_out();
     }
 
     /// Task listener kết thúc; chỉ nhả `running_gen` nếu vẫn đúng thế hệ đang chạy.
@@ -459,7 +461,8 @@ impl AppCore {
         }
     }
 
-    /// Gắn kênh WS của connection hiện tại (session_loop gọi khi bắt đầu).
+    /// Gắn kênh WS test giả không cần chạy listener thật.
+    #[cfg(test)]
     pub(crate) fn set_ws_out(
         &self,
         tx: tokio::sync::mpsc::UnboundedSender<(u16, u8, String)>,
@@ -469,8 +472,37 @@ impl AppCore {
         }
     }
 
+    /// Gắn kênh chỉ khi listener vẫn thuộc thế hệ đang chạy. Không để
+    /// handshake cũ trả về sau logout ghi đè kênh của tài khoản mới.
+    pub(crate) fn set_ws_out_for_live(
+        &self,
+        generation: u64,
+        tx: tokio::sync::mpsc::UnboundedSender<(u16, u8, String)>,
+    ) -> bool {
+        let Ok(st) = Self::lock(&self.live_state) else {
+            return false;
+        };
+        if st.running_gen != Some(generation) {
+            return false;
+        }
+        let Ok(mut slot) = Self::lock(&self.ws_out) else {
+            return false;
+        };
+        *slot = Some(tx);
+        true
+    }
+
+    /// Chỉ dọn kênh của listener hiện tại, kể cả khi listener cũ vừa thoát.
+    pub(crate) fn clear_ws_out_for_live(&self, generation: u64) {
+        if let Ok(st) = Self::lock(&self.live_state) {
+            if st.running_gen == Some(generation) {
+                self.clear_ws_out();
+            }
+        }
+    }
+
     /// Bỏ kênh khi connection đóng; lệnh sau đó trả `sent:false` thay vì treo.
-    pub(crate) fn clear_ws_out(&self) {
+    fn clear_ws_out(&self) {
         if let Ok(mut slot) = Self::lock(&self.ws_out) {
             *slot = None;
         }
