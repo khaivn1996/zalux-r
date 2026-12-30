@@ -142,6 +142,280 @@ enum ChatListEntry {
     BottomPad,
 }
 
+/// Snapshot khoá thật của tin trong danh sách frame trước: chỉ số `Row::Msg`
+/// thuộc vector cũ, không được dùng các chỉ số đó tra vào vector sau khi merge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MessageAnchorKey {
+    id: String,
+    cli_id: String,
+    ts: i64,
+    mine: bool,
+    kind: String,
+    hidden: bool,
+}
+
+impl From<&api::Message> for MessageAnchorKey {
+    fn from(msg: &api::Message) -> Self {
+        Self {
+            id: msg.id.clone(),
+            cli_id: msg.cli_id.clone(),
+            ts: msg.ts,
+            mine: msg.mine,
+            kind: msg.kind.clone(),
+            hidden: msg.hidden,
+        }
+    }
+}
+
+impl MessageAnchorKey {
+    fn identifiable(&self) -> bool {
+        !self.id.is_empty() || !self.cli_id.is_empty()
+    }
+
+    fn same_id(&self, other: &Self) -> bool {
+        self.mine == other.mine && !self.id.is_empty() && self.id == other.id
+    }
+
+    fn same_client_id(&self, other: &Self) -> bool {
+        self.mine == other.mine
+            && !self.cli_id.is_empty()
+            && self.cli_id == other.cli_id
+            // Cho phép pending -> real ID, nhưng không đồng nhất hai ID thật khác nhau.
+            && (self.id.is_empty()
+                || other.id.is_empty()
+                || self.id.starts_with("pending-")
+                || other.id.starts_with("pending-"))
+    }
+
+    fn same_message(&self, other: &Self) -> bool {
+        self.same_id(other) || self.same_client_id(other)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ChatRowKey {
+    TopPad,
+    LoadOlder,
+    GroupGreeting,
+    Empty,
+    Day((i32, u32, u32)),
+    Time(i64),
+    Msg {
+        members: Vec<MessageAnchorKey>,
+        layout: [bool; 6],
+    },
+    Upload(i64, i64),
+    BottomPad,
+}
+
+impl ChatRowKey {
+    fn from_entry(entry: &ChatListEntry, messages: &[api::Message]) -> Self {
+        match entry {
+            ChatListEntry::TopPad => Self::TopPad,
+            ChatListEntry::LoadOlder => Self::LoadOlder,
+            ChatListEntry::GroupGreeting => Self::GroupGreeting,
+            ChatListEntry::Empty => Self::Empty,
+            ChatListEntry::BottomPad => Self::BottomPad,
+            ChatListEntry::Upload { done, tot } => Self::Upload(*done, *tot),
+            ChatListEntry::Row(Row::Day { ts }) => Self::Day(crate::ui::common::day_of(*ts)),
+            ChatListEntry::Row(Row::Time { ts }) => Self::Time(*ts),
+            ChatListEntry::Row(Row::Msg {
+                run,
+                mine,
+                system,
+                show_avatar,
+                show_sender,
+                first_of_group,
+                last_of_group,
+                ..
+            }) => Self::Msg {
+                members: run
+                    .iter()
+                    .filter_map(|&ix| messages.get(ix).map(MessageAnchorKey::from))
+                    .collect(),
+                layout: [
+                    *mine,
+                    *system,
+                    *show_avatar,
+                    *show_sender,
+                    *first_of_group,
+                    *last_of_group,
+                ],
+            },
+        }
+    }
+
+    fn same_slot(&self, other: &Self) -> bool {
+        self == other
+            && match self {
+                Self::Msg { members, .. } => {
+                    !members.is_empty() && members.iter().all(MessageAnchorKey::identifiable)
+                }
+                _ => true,
+            }
+    }
+
+    fn same_members(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Msg { members: a, .. }, Self::Msg { members: b, .. }) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same_message(b))
+            }
+            _ => self.same_slot(other),
+        }
+    }
+
+    fn members(&self) -> &[MessageAnchorKey] {
+        match self {
+            Self::Msg { members, .. } => members,
+            _ => &[],
+        }
+    }
+}
+
+fn snapshot_chat_rows(entries: &[ChatListEntry], messages: &[api::Message]) -> Vec<ChatRowKey> {
+    entries
+        .iter()
+        .map(|entry| ChatRowKey::from_entry(entry, messages))
+        .collect()
+}
+
+/// Ưu tiên ID thật, nếu không có thì mới dùng client ID; bỏ trường hợp mơ hồ.
+fn find_message_row(rows: &[ChatRowKey], key: &MessageAnchorKey) -> Option<usize> {
+    let mut by_id = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.members().iter().any(|m| key.same_id(m)));
+    if let Some((ix, _)) = by_id.next() {
+        return by_id.next().is_none().then_some(ix);
+    }
+    let mut by_cli = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.members().iter().any(|m| key.same_client_id(m)));
+    let (ix, _) = by_cli.next()?;
+    by_cli.next().is_none().then_some(ix)
+}
+
+fn find_same_row(rows: &[ChatRowKey], key: &ChatRowKey) -> Option<usize> {
+    let mut exact = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| key.same_slot(row));
+    if let Some((ix, _)) = exact.next() {
+        return exact.next().is_none().then_some(ix);
+    }
+    // Album/sticker/E2EE có thể gộp hoặc tách hàng ở biên trang cũ.
+    key.members().iter().find_map(|m| find_message_row(rows, m))
+}
+
+/// Chỉ thay phần hàng thật sự thay đổi. GPUI tự tịnh tiến neo nếu hàng đang đọc
+/// còn ở prefix/suffix; chỉ scroll_to khi cần chuyển sang hàng có cùng ID tin.
+fn apply_older_page(list_state: &ListState, old: &[ChatRowKey], new: &[ChatRowKey]) {
+    let old_len = list_state.item_count();
+    let was_following = list_state.is_following_tail();
+    if old_len != old.len() {
+        // Không dùng snapshot không đồng bộ với ListState.
+        list_state.splice(0..old_len, new.len());
+        if was_following {
+            list_state.set_follow_mode(FollowMode::Tail);
+            list_state.scroll_to_end();
+        }
+        return;
+    }
+
+    let top = list_state.logical_scroll_top();
+    let prefix = old
+        .iter()
+        .zip(new)
+        .take_while(|(a, b)| a.same_slot(b))
+        .count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a.same_slot(b))
+        .count();
+    let replaced = prefix..old.len() - suffix;
+    let added = new.len() - prefix - suffix;
+    if !replaced.is_empty() || added > 0 {
+        list_state.splice(replaced.clone(), added);
+    }
+
+    if was_following {
+        list_state.set_follow_mode(FollowMode::Tail);
+        list_state.scroll_to_end();
+        return;
+    }
+    let Some(old_top) = old.get(top.item_ix) else {
+        return;
+    };
+
+    // Nếu đang ở nút tải/divider đầu trang, giữ đầu đoạn lịch sử vừa đọc,
+    // không kéo lên trước tất cả tin vừa nạp rồi tự kích hoạt tải lại.
+    let leading_anchor = old
+        .iter()
+        .position(|row| !row.members().is_empty())
+        .filter(|&first| top.item_ix < first)
+        .and_then(|first| find_same_row(new, &old[first]))
+        .filter(|&ix| new[..ix].iter().any(|row| !row.members().is_empty()));
+
+    let wanted = if let Some(ix) = leading_anchor {
+        ListOffset {
+            item_ix: ix,
+            offset_in_item: gpui::Pixels::ZERO,
+        }
+    } else if !replaced.contains(&top.item_ix) {
+        // Hàng được splice giữ lại, kể cả Day/Time ở giữa lịch sử.
+        // Đo lại đúng hàng neo để clamp offset nếu nội dung vừa thay đổi.
+        let ix = list_state.logical_scroll_top().item_ix;
+        if ix < new.len() {
+            list_state.remeasure_items(ix..ix + 1);
+        }
+        return;
+    } else if let Some(ix) = find_same_row(new, old_top) {
+        // Nếu cụm tin đổi thành một hàng khác, neo vào đầu cụm; chỉ giữ pixel
+        // offset khi toàn bộ tin trong hàng còn nguyên. GPUI sẽ clamp theo chiều
+        // cao thực tế ở lần đo lại, không dùng chiều cao đoán trước.
+        ListOffset {
+            item_ix: ix,
+            offset_in_item: if old_top.same_members(&new[ix]) {
+                top.offset_in_item
+            } else {
+                gpui::Pixels::ZERO
+            },
+        }
+    } else {
+        // Tin neo không còn (hoặc ID không đủ tin cậy): dùng fallback tự nhiên
+        // của GPUI, không đoán bằng timestamp hay index của messages mới.
+        return;
+    };
+
+    if list_state.logical_scroll_top() != wanted {
+        list_state.scroll_to(wanted);
+        list_state.remeasure_items(wanted.item_ix..wanted.item_ix + 1);
+    }
+}
+
+struct PendingHistoryJump {
+    context: (u64, u64),
+    scroll_seq: u64,
+    target: MessageAnchorKey,
+}
+
+impl PendingHistoryJump {
+    fn target_row(
+        &self,
+        context: (u64, u64),
+        scroll_seq: u64,
+        rows: &[ChatRowKey],
+    ) -> Option<usize> {
+        if self.context != context || self.scroll_seq != scroll_seq {
+            return None;
+        }
+        find_message_row(rows, &self.target)
+    }
+}
+
 /// View trung tâm của khung hội thoại (GPUI Entity).
 pub struct ChatPaneView {
     store: Entity<AppStore>,
@@ -159,9 +433,11 @@ pub struct ChatPaneView {
     last_active_tid: Option<String>,
     /// Theo dõi danh sách mục ảo hoá frame trước để `splice` mượt khi chèn tin cũ lên đầu.
     prev_entry_count: usize,
-    prev_has_older: bool,
     prev_has_greeting: bool,
     prev_first_msg_id: String,
+    last_history_context: Option<(u64, u64)>,
+    last_older_page_seq: u64,
+    pending_history_jump: Option<PendingHistoryJump>,
     /// Bộ nhớ đệm danh sách mục đã gộp (`build_rows`) để tránh tính lại mỗi frame khi cuộn 120Hz+.
     cached_entries_key: (
         String,
@@ -177,6 +453,7 @@ pub struct ChatPaneView {
         Option<(i64, i64)>,
     ),
     cached_entries: Rc<Vec<ChatListEntry>>,
+    cached_row_keys: Rc<Vec<ChatRowKey>>,
     /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
     is_scrolled_up: bool,
     /// Khoảng mục đang hiển thị gần nhất để xoá hover tin nhắn ngay khi kéo thanh cuộn / dịch chuyển danh sách.
@@ -215,6 +492,8 @@ impl ChatPaneView {
             let should_load_older = !near_bottom && ev.visible_range.start <= 2 && ev.count >= 10;
 
             let _ = weak_self.update(cx, |this, cx| {
+                // Một thao tác cuộn sau khi yêu cầu tìm tin luôn được ưu tiên.
+                this.pending_history_jump = None;
                 let sig = (ev.visible_range.start, ev.visible_range.end, ev.is_scrolled);
                 if this.last_scroll_sig != Some(sig) {
                     this.last_scroll_sig = Some(sig);
@@ -334,12 +613,38 @@ impl ChatPaneView {
         // Phản ứng với sự kiện cuộn & cập nhật từ AppStore
         let sub_store_events = cx.subscribe_in(&store, window, |this, store, event: &AppEvent, window, cx| match event {
             AppEvent::ScrollChatBottom => {
+                this.pending_history_jump = None;
                 this.is_scrolled_up = false;
                 this.list_state.set_follow_mode(FollowMode::Tail);
                 this.list_state.scroll_to_end();
                 cx.notify();
             }
             AppEvent::ScrollChatToIndex(msg_idx) => {
+                this.pending_history_jump = None;
+                {
+                    let s = store.read(cx);
+                    let context = (s.session_gen, s.chat_seq);
+                    if this.last_history_context == Some(context)
+                        && this.last_older_page_seq != s.older_page_seq
+                    {
+                        // Trang cũ đã merge nhưng chưa splice. Index mới không
+                        // thuộc ListState cũ; nhận diện tin rồi áp dụng sau splice.
+                        this.pending_history_jump = s
+                            .messages
+                            .get(*msg_idx)
+                            .map(MessageAnchorKey::from)
+                            .filter(MessageAnchorKey::identifiable)
+                            .map(|target| PendingHistoryJump {
+                                context,
+                                scroll_seq: s.scroll_seq,
+                                target,
+                            });
+                        this.last_scroll_seq = s.scroll_seq;
+                        this.list_state.pause_following_tail();
+                        cx.notify();
+                        return;
+                    }
+                }
                 let (has_older, rows) = {
                     let s = store.read(cx);
                     let is_group = s.active_thread().map(|th| th.group).unwrap_or(false);
@@ -392,9 +697,11 @@ impl ChatPaneView {
             last_search_open: false,
             last_active_tid: None,
             prev_entry_count: 0,
-            prev_has_older: false,
             prev_has_greeting: false,
             prev_first_msg_id: String::new(),
+            last_history_context: None,
+            last_older_page_seq: 0,
+            pending_history_jump: None,
             cached_entries_key: (
                 String::new(),
                 0,
@@ -409,6 +716,7 @@ impl ChatPaneView {
                 None,
             ),
             cached_entries: Rc::new(Vec::new()),
+            cached_row_keys: Rc::new(Vec::new()),
             is_scrolled_up: false,
             last_scroll_sig: None,
             last_scroll_seq: 0,
@@ -437,9 +745,10 @@ impl ChatPaneView {
             self.last_chat_search_query.clear();
             self.is_scrolled_up = false;
             self.prev_entry_count = 0;
-            self.prev_has_older = false;
             self.prev_has_greeting = false;
             self.prev_first_msg_id.clear();
+            self.last_history_context = None;
+            self.pending_history_jump = None;
             if !self.chat_search_input.read(cx).value().is_empty() {
                 self.chat_search_input.update(cx, |inp, cx| {
                     inp.set_value("", window, cx);
@@ -624,7 +933,7 @@ impl ChatPaneView {
 
         // 5. Danh sách tin nhắn ảo hoá GPUI (`gpui::list` + `ListAlignment::Bottom` + `FollowMode::Tail`)
         // Dùng cache theo khoá `(tid, len, first_id, last_id, ...)` để cuộn 120Hz+ không chạy lại `build_rows`.
-        let (last_msg_id, messages_rev, scroll_seq) = {
+        let (last_msg_id, messages_rev, scroll_seq, history_context, older_page_seq) = {
             let s = self.store.read(cx);
             let lid = s
                 .messages
@@ -636,7 +945,13 @@ impl ChatPaneView {
                     )
                 })
                 .unwrap_or_default();
-            (lid, s.messages_rev, s.scroll_seq)
+            (
+                lid,
+                s.messages_rev,
+                s.scroll_seq,
+                (s.session_gen, s.chat_seq),
+                s.older_page_seq,
+            )
         };
         let (has_created_card_now, hydrated_sys_count) = {
             let s = self.store.read(cx);
@@ -676,7 +991,10 @@ impl ChatPaneView {
             hydrated_sys_count,
             upload_pair,
         );
-        let entries_rebuilt = self.cached_entries_key != cache_key;
+        // Kể cả trang chỉ có tin trùng đã bổ sung nội dung, không đổi số tin.
+        let entries_rebuilt = self.cached_entries_key != cache_key
+            || self.last_older_page_seq != older_page_seq;
+        let previous_row_keys = self.cached_row_keys.clone();
         if entries_rebuilt {
             let rows = {
                 let s = self.store.read(cx);
@@ -702,6 +1020,7 @@ impl ChatPaneView {
                 entries.push(ChatListEntry::Upload { done, tot });
             }
             entries.push(ChatListEntry::BottomPad);
+            self.cached_row_keys = Rc::new(snapshot_chat_rows(&entries, &self.store.read(cx).messages));
             self.cached_entries = Rc::new(entries);
             self.cached_entries_key = cache_key;
         }
@@ -709,12 +1028,20 @@ impl ChatPaneView {
         // Đồng bộ `ListState` theo sự kiện đổi hội thoại / chèn tin cũ lên đầu / thêm tin mới.
         let total_entries = self.cached_entries.len();
         let old_len = self.list_state.item_count();
+        let same_session = self
+            .last_history_context
+            .is_some_and(|(session, _)| session == history_context.0);
         let prepended_older = !thread_switched
-            && !first_msg_id.is_empty()
-            && !self.prev_first_msg_id.is_empty()
-            && first_msg_id != self.prev_first_msg_id
-            && total_entries > old_len
-            && old_len > 0;
+            && entries_rebuilt
+            && old_len > 0
+            && ((self.last_history_context == Some(history_context)
+                && older_page_seq != self.last_older_page_seq)
+                // Giữ nhánh nạp cửa sổ cũ khi tìm tin (chat_seq có thể đổi).
+                || (same_session
+                    && !first_msg_id.is_empty()
+                    && !self.prev_first_msg_id.is_empty()
+                    && first_msg_id != self.prev_first_msg_id
+                    && total_entries > old_len));
         let dropped_top_greeting = !thread_switched
             && !prepended_older
             && self.prev_has_greeting
@@ -731,55 +1058,7 @@ impl ChatPaneView {
             // thay vì cắt ở đuôi để không làm lệch cache chiều cao các hàng phía dưới.
             self.list_state.splice(1..2, 0);
         } else if prepended_older {
-            // Chèn tin cũ lên đầu danh sách: nếu đang neo ở đáy (`is_following_tail()`) thì giữ nguyên
-            // ở cuối khung chat thay vì giật ngược lên đầu; chỉ neo lại `prev_first_msg_id` khi người
-            // dùng thực sự đang cuộn lên trên để tải thêm tin cũ.
-            let was_following = self.list_state.is_following_tail();
-            let (insert_at, added) = if self.prev_has_older == has_older {
-                let ins = 1 + usize::from(has_older);
-                let add = total_entries - old_len;
-                self.list_state.splice(ins..ins, add);
-                (ins, add)
-            } else if self.prev_has_older && !has_older {
-                let add = total_entries + 1 - old_len;
-                self.list_state.splice(1..2, add);
-                (1, add)
-            } else {
-                let add = total_entries - old_len;
-                self.list_state.splice(1..1, add);
-                (1, add)
-            };
-            if was_following {
-                self.list_state.set_follow_mode(FollowMode::Tail);
-                self.list_state.scroll_to_end();
-            } else {
-                let prev_id = self.prev_first_msg_id.as_str();
-                let prev_msg_idx = {
-                    let s = self.store.read(cx);
-                    s.messages.iter().position(|m| {
-                        let key = if !m.id.is_empty() {
-                            m.id.as_str()
-                        } else {
-                            m.cli_id.as_str()
-                        };
-                        key == prev_id
-                    })
-                };
-                let anchor_ix = prev_msg_idx
-                    .and_then(|target_idx| {
-                        self.cached_entries.iter().position(|entry| match entry {
-                            ChatListEntry::Row(Row::Msg { idx, run, .. }) => {
-                                *idx == target_idx || run.contains(&target_idx)
-                            }
-                            _ => false,
-                        })
-                    })
-                    .unwrap_or_else(|| (insert_at + added).min(total_entries.saturating_sub(1)));
-                self.list_state.scroll_to(ListOffset {
-                    item_ix: anchor_ix,
-                    offset_in_item: px(0.0),
-                });
-            }
+            apply_older_page(&self.list_state, &previous_row_keys, &self.cached_row_keys);
         } else if total_entries != old_len {
             if self.list_state.is_following_tail() {
                 self.list_state.splice(0..old_len, total_entries);
@@ -810,8 +1089,18 @@ impl ChatPaneView {
             self.list_state.set_follow_mode(FollowMode::Tail);
             self.list_state.scroll_to_end();
         }
+        if let Some(jump) = self.pending_history_jump.take() {
+            if let Some(ix) = jump.target_row(history_context, scroll_seq, &self.cached_row_keys) {
+                self.list_state.pause_following_tail();
+                self.list_state.scroll_to(ListOffset {
+                    item_ix: ix,
+                    offset_in_item: gpui::Pixels::ZERO,
+                });
+            }
+        }
         self.prev_entry_count = total_entries;
-        self.prev_has_older = has_older;
+        self.last_history_context = Some(history_context);
+        self.last_older_page_seq = older_page_seq;
         self.prev_has_greeting = has_greeting_now;
         self.prev_first_msg_id = first_msg_id;
 
@@ -1148,6 +1437,7 @@ impl ChatPaneView {
                     .hover(move |s| s.bg(pal.surface2))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
+                        this.pending_history_jump = None;
                         this.is_scrolled_up = false;
                         if this.store.read(cx).has_newer {
                             this.list_state.set_follow_mode(FollowMode::Tail);
@@ -4203,6 +4493,324 @@ pub(crate) fn render_group_greeting_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic_history(count: usize) -> Vec<api::Message> {
+        (0..count)
+            .map(|i| api::Message {
+                id: format!("id-{i}"),
+                cli_id: format!("cli-{i}"),
+                sender_uid: format!("sender-{i}"),
+                text: format!("Synthetic {i}"),
+                kind: "webchat".into(),
+                ts: 1_700_000_000_000 + i as i64 * 1000,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn history_entries(messages: &[api::Message], has_older: bool) -> Vec<ChatListEntry> {
+        let mut entries = vec![ChatListEntry::TopPad];
+        if has_older {
+            entries.push(ChatListEntry::LoadOlder);
+        }
+        entries.extend(
+            build_rows(messages, false)
+                .into_iter()
+                .map(ChatListEntry::Row),
+        );
+        entries.push(ChatListEntry::BottomPad);
+        entries
+    }
+
+    #[test]
+    fn history_page_keeps_top_message_and_offset() {
+        let messages = synthetic_history(80);
+        let old_messages = &messages[45..];
+        let old_entries = history_entries(old_messages, true);
+        let new_entries = history_entries(&messages, true);
+        let list_state = ListState::new(old_entries.len(), ListAlignment::Bottom, px(320.0));
+        list_state.set_follow_mode(FollowMode::Tail);
+        let before = ListOffset {
+            item_ix: 3,
+            offset_in_item: px(14.0),
+        };
+        list_state.scroll_to(before);
+        apply_older_page(
+            &list_state,
+            &snapshot_chat_rows(&old_entries, old_messages),
+            &snapshot_chat_rows(&new_entries, &messages),
+        );
+        eprintln!(
+            "before={:?}; after={:?}",
+            before,
+            list_state.logical_scroll_top()
+        );
+        assert_eq!(
+            list_state.logical_scroll_top(),
+            ListOffset {
+                item_ix: 48,
+                offset_in_item: px(14.0)
+            }
+        );
+    }
+
+    fn history_keys(messages: &[api::Message], has_older: bool) -> Vec<ChatRowKey> {
+        snapshot_chat_rows(&history_entries(messages, has_older), messages)
+    }
+
+    fn history_offset(item_ix: usize, offset: f32) -> ListOffset {
+        ListOffset {
+            item_ix,
+            offset_in_item: px(offset),
+        }
+    }
+
+    fn anchored_history(rows: &[ChatRowKey], at: ListOffset) -> ListState {
+        let state = ListState::new(rows.len(), ListAlignment::Bottom, px(320.0));
+        state.set_follow_mode(FollowMode::Tail);
+        state.scroll_to(at);
+        state
+    }
+
+    #[test]
+    fn history_repeated_pages_and_exhaustion_keep_reading_position() {
+        let messages = synthetic_history(90);
+        for iteration in 0..20 {
+            // Thay đổi vị trí đọc giữa trang, gồm cả tin đầu.
+            let key = MessageAnchorKey::from(&messages[55 + iteration]);
+            let old = history_keys(&messages[55..], true);
+            let page = history_keys(&messages[10..], true);
+            let final_page = history_keys(&messages, false);
+            let ix = find_message_row(&old, &key).unwrap();
+            let state = anchored_history(&old, history_offset(ix, 14.0));
+
+            apply_older_page(&state, &old, &page);
+            assert_eq!(state.logical_scroll_top(), history_offset(ix + 45, 14.0));
+            assert_eq!(state.item_count(), page.len());
+            assert!(!state.is_following_tail());
+            apply_older_page(&state, &page, &final_page);
+            let expected = find_message_row(&final_page, &key).unwrap();
+            assert_eq!(expected, ix + 45 + 10 - 1);
+            assert_eq!(state.logical_scroll_top(), history_offset(expected, 14.0));
+            assert_eq!(state.item_count(), final_page.len());
+        }
+    }
+
+    #[test]
+    fn history_empty_page_removes_loader_without_jump() {
+        let messages = synthetic_history(35);
+        let old = history_keys(&messages, true);
+        let new = history_keys(&messages, false);
+        let state = anchored_history(&old, history_offset(3, 14.0));
+        apply_older_page(&state, &old, &new);
+        assert_eq!(state.logical_scroll_top(), history_offset(2, 14.0));
+        assert_eq!(state.item_count(), new.len());
+    }
+
+    #[test]
+    fn history_loader_and_day_at_top_stay_with_preexisting_messages() {
+        let messages = synthetic_history(80);
+        let old = history_keys(&messages[45..], true);
+        let new = history_keys(&messages, true);
+        for ix in 0..3 {
+            let state = anchored_history(&old, history_offset(ix, 0.0));
+            apply_older_page(&state, &old, &new);
+            assert_eq!(state.logical_scroll_top(), history_offset(48, 0.0));
+        }
+    }
+
+    #[test]
+    fn history_prepend_with_live_tail_across_day_boundary() {
+        let mut messages = synthetic_history(81);
+        // Đổi ngày của trang cũ để đi qua divider.
+        for msg in &mut messages[..45] {
+            msg.ts -= 24 * 60 * 60 * 1000;
+        }
+        let old = history_keys(&messages[45..80], true);
+        let new = history_keys(&messages, true);
+        let key = MessageAnchorKey::from(&messages[52]);
+        let state = anchored_history(
+            &old,
+            history_offset(find_message_row(&old, &key).unwrap(), 14.0),
+        );
+        apply_older_page(&state, &old, &new);
+        assert_eq!(
+            state.logical_scroll_top(),
+            history_offset(find_message_row(&new, &key).unwrap(), 14.0)
+        );
+        assert_eq!(state.item_count(), new.len());
+
+        // Đang theo đáy / bấm xuống mới nhất không bị kéo về đoạn cũ.
+        state.set_follow_mode(FollowMode::Tail);
+        state.scroll_to_end();
+        apply_older_page(&state, &new, &old);
+        assert!(state.is_following_tail());
+        assert_eq!(state.logical_scroll_top(), history_offset(old.len(), 0.0));
+    }
+
+    #[test]
+    fn history_regroup_sticker_album_and_e2ee_at_page_seam() {
+        for kind in ["chat.sticker", "chat.photo", "e2ee"] {
+            let mut messages = synthetic_history(80);
+            for msg in &mut messages[44..47] {
+                msg.sender_uid = "same-sender".into();
+                match kind {
+                    "chat.sticker" => {
+                        msg.kind = kind.into();
+                        msg.sticker = Some((1, 1));
+                    }
+                    "chat.photo" => {
+                        msg.kind = kind.into();
+                        msg.text.clear();
+                        msg.attachment = Some(api::Attachment {
+                            kind: "image".into(),
+                            url: "https://example.invalid/photo.jpg".into(),
+                            ..Default::default()
+                        });
+                    }
+                    _ => msg.raw = r#"{"e2eeStatus":1}"#.into(),
+                }
+            }
+            let key = MessageAnchorKey::from(&messages[45]);
+            let old = history_keys(&messages[45..], true);
+            let new = history_keys(&messages, true);
+            let ix = find_message_row(&old, &key).unwrap();
+            let expected = find_message_row(&new, &key).unwrap();
+            assert_eq!(old[ix].members().len(), 2, "{kind}");
+            assert_eq!(new[expected].members().len(), 3, "{kind}");
+            let state = anchored_history(&old, history_offset(ix, 14.0));
+            apply_older_page(&state, &old, &new);
+            assert_eq!(
+                state.logical_scroll_top(),
+                history_offset(expected, 0.0),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_poll_keeps_latest_and_never_guesses_missing_message() {
+        let mut messages = synthetic_history(80);
+        for ix in [44, 45] {
+            messages[ix].kind = "group.poll".into();
+            messages[ix].raw = r#"{"poll_detail":{"poll_id":19,"question":"Test"}}"#.into();
+        }
+        let old = history_keys(&messages[45..], true);
+        let new = history_keys(&messages, true);
+        let key = MessageAnchorKey::from(&messages[45]);
+        let old_ix = find_message_row(&old, &key).unwrap();
+        let new_ix = find_message_row(&new, &key).unwrap();
+        assert!(find_message_row(&new, &MessageAnchorKey::from(&messages[44])).is_none());
+        let state = anchored_history(&old, history_offset(old_ix, 14.0));
+        apply_older_page(&state, &old, &new);
+        assert_eq!(state.logical_scroll_top(), history_offset(new_ix, 14.0));
+
+        // Cùng timestamp/client ID nhưng khác ID thật không được coi là cùng tin.
+        messages[45].id = "unrelated-real-id".into();
+        let without_anchor = history_keys(&messages, true);
+        assert_eq!(find_same_row(&without_anchor, &old[old_ix]), None);
+    }
+
+    #[test]
+    fn history_pending_ack_and_ambiguous_client_id() {
+        let mut messages = synthetic_history(81);
+        messages[45].mine = true;
+        let mut old_msgs = messages[45..80].to_vec();
+        old_msgs[0].id = "pending-45".into();
+        old_msgs[0].pending = true;
+        let old = history_keys(&old_msgs, true);
+        let new = history_keys(&messages, true);
+        let key = MessageAnchorKey::from(&old_msgs[0]);
+        let state = anchored_history(&old, history_offset(3, 14.0));
+        apply_older_page(&state, &old, &new);
+        let expected = find_message_row(&new, &key).unwrap();
+        assert_eq!(state.logical_scroll_top(), history_offset(expected, 14.0));
+
+        messages[46].mine = true;
+        messages[46].cli_id = messages[45].cli_id.clone();
+        let ambiguous = history_keys(&messages, true);
+        assert_eq!(find_message_row(&ambiguous, &key), None);
+    }
+
+    #[test]
+    fn history_time_divider_and_final_group_greeting() {
+        let mut messages = synthetic_history(18);
+        // Tạo mốc giờ trong phần lịch sử cũ của người đọc.
+        for msg in &mut messages[12..] {
+            msg.ts += crate::ui::rows::TIME_GAP_MS + 1000;
+        }
+        let old = {
+            let mut entries = vec![ChatListEntry::TopPad, ChatListEntry::LoadOlder];
+            entries.extend(
+                build_rows(&messages[8..], true)
+                    .into_iter()
+                    .map(ChatListEntry::Row),
+            );
+            entries.push(ChatListEntry::BottomPad);
+            snapshot_chat_rows(&entries, &messages[8..])
+        };
+        let new = {
+            let mut entries = vec![ChatListEntry::TopPad, ChatListEntry::GroupGreeting];
+            entries.extend(
+                build_rows(&messages, true)
+                    .into_iter()
+                    .map(ChatListEntry::Row),
+            );
+            entries.push(ChatListEntry::BottomPad);
+            snapshot_chat_rows(&entries, &messages)
+        };
+        let ix = old
+            .iter()
+            .position(|r| matches!(r, ChatRowKey::Time(_)))
+            .unwrap();
+        let expected = find_same_row(&new, &old[ix]).unwrap();
+        let state = anchored_history(&old, history_offset(ix, 7.0));
+        apply_older_page(&state, &old, &new);
+        assert_eq!(state.logical_scroll_top(), history_offset(expected, 7.0));
+        assert_eq!(state.item_count(), new.len());
+    }
+
+    #[test]
+    fn history_duplicate_page_live_arrival_and_recall() {
+        let messages = synthetic_history(81);
+        let old = history_keys(&messages[45..80], true);
+        let mut merged = messages[45..80].to_vec();
+        merged.extend_from_slice(&messages[..47]);
+        merged.push(messages[80].clone());
+        crate::app::chat_actions::dedupe_messages(&mut merged);
+        merged.sort_by_key(|m| m.ts);
+        assert_eq!(merged.len(), 81);
+        let key = MessageAnchorKey::from(&messages[45]);
+        merged[45].kind = "chat.undo".into();
+        merged[45].text.clear();
+        let new = history_keys(&merged, true);
+        let state = anchored_history(&old, history_offset(3, 14.0));
+        apply_older_page(&state, &old, &new);
+        assert_eq!(
+            state.logical_scroll_top(),
+            history_offset(find_message_row(&new, &key).unwrap(), 14.0)
+        );
+        // Logic lựa chọn hiện hành vẫn dịch theo số tin prepend thực tế.
+        let mut selected = vec![0, 10];
+        crate::app::chat_actions::shift_selection_indices(&mut selected, 45);
+        assert_eq!(selected, [45, 55]);
+    }
+
+    #[test]
+    fn history_explicit_jump_requires_current_context_and_scroll_sequence() {
+        let messages = synthetic_history(80);
+        let new = history_keys(&messages, true);
+        let jump = PendingHistoryJump {
+            context: (11, 5),
+            scroll_seq: 7,
+            target: MessageAnchorKey::from(&messages[20]),
+        };
+        assert_eq!(jump.target_row((11, 5), 7, &new), Some(23));
+        // Mới nhất hay đổi hội thoại / phiên sau khi merge thắng yêu cầu cũ.
+        assert_eq!(jump.target_row((11, 5), 8, &new), None);
+        assert_eq!(jump.target_row((11, 6), 7, &new), None);
+        assert_eq!(jump.target_row((12, 5), 7, &new), None);
+    }
 
     #[test]
     fn fmt_media_duration_formats_mss() {

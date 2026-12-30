@@ -2496,6 +2496,7 @@ pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
         let oldest = s.messages.first().map(|m| m.ts).unwrap_or(0);
         if oldest <= 0 {
             s.has_older = false;
+            s.older_page_seq = s.older_page_seq.wrapping_add(1);
             cx.notify();
             return None;
         }
@@ -2512,10 +2513,6 @@ pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
         let tid_bg = tid.clone();
         let older_res = spawn_bg(async move { api::history_before(&tid_bg, oldest).await }).await;
         let missing_senders = store.update(cx, |s, cx| {
-            if s.load_older_tid.as_deref() == Some(tid.as_str()) {
-                s.load_older_busy = false;
-                s.load_older_tid = None;
-            }
             if !s.logged_in
                 || s.session_gen != sess_gen
                 || s.chat_seq != chat_seq
@@ -2524,9 +2521,16 @@ pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
                 cx.notify();
                 return Vec::new();
             }
+            // Kết quả muộn của A trước khi A -> B -> A không được xoá
+            // cờ đang tải của yêu cầu mới trong A.
+            if s.load_older_tid.as_deref() == Some(tid.as_str()) {
+                s.load_older_busy = false;
+                s.load_older_tid = None;
+            }
             match older_res {
                 Ok(Ok(list)) if list.is_empty() => {
                     s.has_older = false;
+                    s.older_page_seq = s.older_page_seq.wrapping_add(1);
                     let msg = i18n::t(s.lang(), "Đã hết tin cũ hơn", "No older messages");
                     s.show_toast(msg, false, cx);
                 }
@@ -2551,6 +2555,7 @@ pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
                         }
                     }
                     s.messages = merged;
+                    s.older_page_seq = s.older_page_seq.wrapping_add(1);
                 }
                 Ok(Err(e)) => s.show_toast(e, true, cx),
                 Err(e) => s.show_toast(e.to_string(), true, cx),

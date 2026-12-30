@@ -76,6 +76,9 @@ pub struct AppStore {
     pub chat_seq: u64,
     pub has_older: bool,
     pub has_newer: bool,
+    /// Tăng khi áp dụng kết quả trang lịch sử cũ (kể cả hết trang), để UI
+    /// phân biệt prepend với nhảy tìm kiếm hoặc đổi cửa sổ tin nhắn.
+    pub older_page_seq: u64,
     pub load_older_busy: bool,
     pub load_older_tid: Option<String>,
     pub load_newer_busy: bool,
@@ -410,6 +413,7 @@ impl AppStore {
             chat_seq: 0,
             has_older: true,
             has_newer: false,
+            older_page_seq: 0,
             load_older_busy: false,
             load_older_tid: None,
             load_newer_busy: false,
