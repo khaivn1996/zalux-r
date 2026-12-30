@@ -1481,8 +1481,12 @@ fn chat_pane_width(store: &Entity<AppStore>, window: &Window, cx: &App) -> f32 {
     } else {
         320.0
     };
-    let info_w = if s.show_info && s.rail_tab != 1 && s.active.is_some() && vw >= 1160.0 {
-        300.0
+    let info_w = if s.show_info
+        && s.rail_tab != 1
+        && s.active.is_some()
+        && vw >= super::OVERLAY_INFO_BP as f32
+    {
+        super::info::effective_info_panel_width(vw, s.info_panel_preferred_width)
     } else {
         0.0
     };

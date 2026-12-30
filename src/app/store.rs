@@ -118,6 +118,8 @@ pub struct AppStore {
 
     // --- Panel Thông tin & Popup Nhóm/Người ---
     pub show_info: bool,
+    /// Bề rộng do người dùng kéo, theo đơn vị logic; None giữ mặc định responsive.
+    pub info_panel_preferred_width: Option<f32>,
     pub group_popup_open: bool,
     pub group_popup_settings: bool,
     pub group_popup_members: bool,
@@ -453,6 +455,7 @@ impl AppStore {
             thread_drafts: HashMap::new(),
             typing_until: 0,
             show_info: false,
+            info_panel_preferred_width: None,
             group_popup_open: false,
             group_popup_settings: false,
             group_popup_members: false,

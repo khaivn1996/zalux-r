@@ -139,6 +139,14 @@ pub(crate) fn should_resize_window_on_login(
     !cur_maximized && !want_maximized && (cur_w < 500.0 || cur_h < 560.0)
 }
 
+#[derive(Clone, Copy)]
+struct InfoResizeDrag {
+    start_x: f32,
+    start_width: f32,
+    overlay: bool,
+    session_gen: u64,
+}
+
 /// Cửa sổ chính của Zalux trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
 /// Shell 3-pane, đồng thời gắn toàn bộ overlay tầng gốc.
 pub struct RootShell {
@@ -199,6 +207,7 @@ pub struct RootShell {
     floating_slide_progress: f32,
     floating_slide_target: f32,
     floating_slide_seq: u64,
+    info_resize_drag: Option<InfoResizeDrag>,
     droplet_dragging: bool,
     droplet_drag_start_y: f32,
     droplet_drag_start_ratio: f32,
@@ -218,6 +227,128 @@ pub struct RootShell {
 }
 
 impl RootShell {
+    fn render_resizable_info_panel(
+        &self,
+        width: f32,
+        overlay: bool,
+        pal: theme::Palette,
+        lang: crate::i18n::Lang,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let dragging = self.info_resize_drag.is_some();
+        let handle = div()
+            .id("info-panel-resize")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(px(8.0))
+            .occlude()
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .when(dragging, |el| el.bg(pal.accent_soft))
+            .hover(move |el| el.bg(pal.accent_soft))
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(crate::i18n::t(
+                    lang,
+                    "Kéo để đổi chiều rộng · Nhấp đúp để đặt lại",
+                    "Drag to resize · Double-click to reset",
+                ))
+                .build(window, cx)
+            })
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if this.store.read(cx).app_lock.locked() {
+                    return;
+                }
+                if ev.click_count >= 2 {
+                    this.info_resize_drag = None;
+                    this.store.update(cx, |s, cx| {
+                        s.info_panel_preferred_width = None;
+                        cx.notify();
+                    });
+                } else {
+                    this.info_resize_drag = Some(InfoResizeDrag {
+                        start_x: logical(ev.position.x),
+                        start_width: width,
+                        overlay,
+                        session_gen: this.store.read(cx).session_gen,
+                    });
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.stop_info_resize(cx);
+            }))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .absolute()
+                    .top(gpui::relative(0.5))
+                    .left(px(2.0))
+                    .mt(px(-14.0))
+                    .w(px(3.0))
+                    .h(px(28.0))
+                    .rounded_full()
+                    .bg(if dragging { pal.accent } else { pal.border_strong }),
+            );
+        div()
+            .relative()
+            .h_full()
+            .w(px(width))
+            .flex_shrink_0()
+            .child(info::render_info_panel(&self.info))
+            .child(handle)
+            .into_any_element()
+    }
+
+    fn stop_info_resize(&mut self, cx: &mut Context<Self>) {
+        if self.info_resize_drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn update_info_resize(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.info_resize_drag else {
+            return;
+        };
+        let vw = logical(window.viewport_size().width);
+        let s = self.store.read(cx);
+        let overlay = vw > 100.0 && vw < OVERLAY_INFO_BP as f32;
+        if event.pressed_button != Some(MouseButton::Left)
+            || !window.is_window_active()
+            || !s.logged_in
+            || !s.show_info
+            || s.rail_tab == 1
+            || s.active.is_none()
+            || s.app_lock.locked()
+            || s.session_gen != drag.session_gen
+            || overlay != drag.overlay
+        {
+            self.stop_info_resize(cx);
+            return;
+        }
+        let current_width = info::effective_info_panel_width(vw, s.info_panel_preferred_width);
+        cx.stop_propagation();
+        let next = info::dragged_info_panel_width(
+            vw,
+            drag.start_width,
+            drag.start_x,
+            logical(event.position.x),
+        );
+        if (current_width - next).abs() >= 0.5 {
+            self.store.update(cx, |s, cx| {
+                s.info_panel_preferred_width = Some(next);
+                cx.notify();
+            });
+        }
+    }
+
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
 
@@ -486,6 +617,7 @@ impl RootShell {
             floating_slide_progress: 0.0,
             floating_slide_target: 0.0,
             floating_slide_seq: 0,
+            info_resize_drag: None,
             droplet_dragging: false,
             droplet_drag_start_y: 0.0,
             droplet_drag_start_ratio: initial_drop_y,
@@ -1702,6 +1834,20 @@ impl Render for RootShell {
             self.droplet_target_y_ratio = clamped_cfg_drop_y;
         }
 
+        if self.info_resize_drag.is_some_and(|drag| {
+            let s = self.store.read(cx);
+            !logged_in
+                || !show_info
+                || rail_tab == 1
+                || !has_active
+                || !window.is_window_active()
+                || s.app_lock.locked()
+                || s.session_gen != drag.session_gen
+                || info_overlay != drag.overlay
+        }) {
+            self.info_resize_drag = None;
+        }
+
         if self.droplet_dragging && (!logged_in || !window.is_window_active()) {
             self.droplet_dragging = false;
             self.droplet_drag_moved = false;
@@ -1790,6 +1936,10 @@ impl Render for RootShell {
 
         let with_info = show_info && rail_tab != 1 && has_active;
         let show_info_overlay = with_info && info_overlay;
+        let info_width = info::effective_info_panel_width(
+            vw as f32,
+            self.store.read(cx).info_panel_preferred_width,
+        );
 
         if show_info_overlay && !self.last_show_info {
             self.local_info_anim_gen = self.local_info_anim_gen.wrapping_add(1);
@@ -2002,7 +2152,9 @@ impl Render for RootShell {
                     .child(chat_el),
             );
             if with_info && !info_overlay {
-                main_stage = main_stage.child(info::render_info_panel(&self.info));
+                main_stage = main_stage.child(self.render_resizable_info_panel(
+                    info_width, false, pal, lang, cx,
+                ));
             }
         }
 
@@ -2051,7 +2203,7 @@ impl Render for RootShell {
                     spread_radius: px(0.0),
                     inset: false,
                 }])
-                .child(info::render_info_panel(&self.info))
+                .child(self.render_resizable_info_panel(info_width, true, pal, lang, cx))
                 .with_animation(
                     ("overlay-info-drawer-in", info_anim_key),
                     Animation::new(Duration::from_millis(210)).with_easing(ease_out_quint()),
@@ -2657,6 +2809,27 @@ impl Render for RootShell {
                     this.finish_droplet_drag_or_click(cx);
                 }));
             root = root.child(drag_capture);
+        }
+
+        // Giữ sự kiện kéo khi con trỏ rời mép panel; không để click/drag xuyên xuống chat.
+        if self.info_resize_drag.is_some() {
+            root = root.child(
+                div()
+                    .id("info-resize-drag-capture")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .on_mouse_move(cx.listener(Self::update_info_resize))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.stop_info_resize(cx);
+                    }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.stop_info_resize(cx);
+                    }))
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+            );
         }
 
         // --- Dropdown Phân loại nổi tầng RootShell (backdrop toàn cửa sổ chặn cả chuột trái/phải,

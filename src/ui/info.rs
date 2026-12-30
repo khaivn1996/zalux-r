@@ -1,4 +1,4 @@
-//! Panel Thông tin hội thoại (300px bên phải) & Popup Hồ sơ Cá nhân / Nhóm thuần GPUI.
+//! Panel Thông tin hội thoại (bên phải, có thể co giãn) & Popup Hồ sơ Cá nhân / Nhóm thuần GPUI.
 //!
 //! Exports:
 //! - `InfoPanelView` (`Entity` implementing `Render`, sở hữu `InputState` cho biệt danh,
@@ -40,6 +40,83 @@ use crate::ui::theme::{Palette, hex, hexa, palette};
 // ---------------------------------------------------------------------------
 // Hỗ trợ thuần dùng chung giữa InfoPanelView, GroupCard & PersonCard
 // ---------------------------------------------------------------------------
+
+const DEFAULT_INFO_WIDTH: f32 = 300.0;
+const MIN_INFO_WIDTH: f32 = 260.0;
+const MAX_INFO_WIDTH: f32 = 640.0;
+const MIN_CHAT_WIDTH: f32 = 440.0;
+
+/// Một nguồn bề rộng cho cả Shell, panel (kể cả Kho lưu trữ) và bubble chat.
+/// Chỉ clamp bề rộng hiển thị — giữ lựa chọn gốc khi người dùng thu hẹp cửa sổ.
+pub(crate) fn effective_info_panel_width(viewport: f32, preferred: Option<f32>) -> f32 {
+    let vw = if viewport.is_finite() && viewport > 100.0 {
+        viewport
+    } else {
+        1180.0
+    };
+    let (min_w, max_w, default_w) = if vw < super::OVERLAY_INFO_BP as f32 {
+        // Drawer vẫn chừa vùng scrim để đóng; mặc định như panel cũ.
+        let max_w = (vw - 44.0).clamp(1.0, MAX_INFO_WIDTH);
+        let min_w = MIN_INFO_WIDTH.min(max_w);
+        let default_w = (vw - 64.0 - 44.0).clamp(min_w, 312.0f32.min(max_w));
+        (min_w, max_w, default_w)
+    } else {
+        // Chừa cả sidebar khi đang thu gọn để mở lại không làm tràn chat.
+        let nav_w = 64.0 + super::sidebar::compute_sidebar_width(false, f64::from(vw));
+        let max_w = (vw - nav_w - MIN_CHAT_WIDTH).clamp(MIN_INFO_WIDTH, MAX_INFO_WIDTH);
+        (MIN_INFO_WIDTH, max_w, DEFAULT_INFO_WIDTH)
+    };
+    preferred
+        .filter(|w| w.is_finite())
+        .unwrap_or(default_w)
+        .clamp(min_w, max_w)
+}
+
+pub(crate) fn dragged_info_panel_width(
+    viewport: f32,
+    start_width: f32,
+    start_x: f32,
+    current_x: f32,
+) -> f32 {
+    effective_info_panel_width(viewport, Some(start_width + start_x - current_x))
+}
+
+#[cfg(test)]
+mod info_panel_width_tests {
+    use super::*;
+
+    #[test]
+    fn responsive_default_preserves_docked_and_overlay_sizes() {
+        assert_eq!(effective_info_panel_width(1920.0, None), 300.0);
+        assert_eq!(effective_info_panel_width(1160.0, None), 300.0);
+        assert_eq!(effective_info_panel_width(1000.0, None), 312.0);
+        assert_eq!(effective_info_panel_width(350.0, None), 260.0);
+    }
+
+    #[test]
+    fn wider_info_panel_keeps_chat_or_overlay_scrim_accessible() {
+        assert_eq!(effective_info_panel_width(1920.0, Some(900.0)), 640.0);
+        assert_eq!(effective_info_panel_width(1160.0, Some(640.0)), 336.0);
+        assert_eq!(effective_info_panel_width(500.0, Some(640.0)), 456.0);
+        assert_eq!(effective_info_panel_width(260.0, Some(640.0)), 216.0);
+        assert_eq!(effective_info_panel_width(1920.0, Some(10.0)), 260.0);
+    }
+
+    #[test]
+    fn drag_uses_start_width_and_logical_coordinates_without_accumulation() {
+        assert_eq!(dragged_info_panel_width(1920.0, 300.0, 1600.0, 1360.0), 540.0);
+        assert_eq!(dragged_info_panel_width(1920.0, 300.0, 1600.0, 1700.0), 260.0);
+        assert_eq!(dragged_info_panel_width(800.0, 312.0, 488.0, 300.0), 500.0);
+        assert_eq!(effective_info_panel_width(1920.0, Some(f32::NAN)), 300.0);
+    }
+
+    #[test]
+    fn viewport_clamp_does_not_mutate_preferred_width() {
+        let preferred = Some(580.0);
+        assert_eq!(effective_info_panel_width(1160.0, preferred), 336.0);
+        assert_eq!(effective_info_panel_width(1920.0, preferred), 580.0);
+    }
+}
 
 fn current_uid(s: &AppStore) -> String {
     if !s.me.uid.is_empty() {
@@ -789,6 +866,12 @@ impl InfoPanelView {
         let badge_bg = ext_badge_color(ext);
         let date_lbl = fmt_rel_time(f.ts, lang);
         let name_hint = m::file_name_hint("file", &f.title, &f.href);
+        let full_file_name = if f.title.is_empty() {
+            name_hint.clone()
+        } else {
+            f.title.clone()
+        };
+        let tooltip_name = full_file_name.clone();
         let local_p = saved_files
             .get(&f.href)
             .cloned()
@@ -983,10 +1066,14 @@ impl InfoPanelView {
                     .gap(px(2.0))
                     .child(
                         div()
+                            .id(SharedString::from(format!("info-fname-{idx}")))
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text)
-                            .child(crate::ui::bubbles::file_name_label(&f.title.clone())),
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip_name.clone()).build(window, cx)
+                            })
+                            .child(crate::ui::bubbles::file_name_label(&full_file_name)),
                     )
                     .child(meta_sub),
             )
@@ -1136,6 +1223,7 @@ impl InfoPanelView {
         downloading: &HashSet<String>,
         lang: Lang,
         pal: Palette,
+        info_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let q = crate::ui::sidebar::fold_vi_search(self.archive_search_input.read(cx).value().trim());
@@ -1430,7 +1518,7 @@ impl InfoPanelView {
         }
 
         div()
-            .w(px(300.0))
+            .w(px(info_width))
             .h_full()
             .flex_shrink_0()
             .bg(pal.bg2)
@@ -1463,6 +1551,11 @@ impl InfoPanelView {
 impl Render for InfoPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cur_archive_tab = self.archive_tab;
+        let live_vw = logical(window.viewport_size().width);
+        let info_width = effective_info_panel_width(
+            live_vw,
+            self.store.read(cx).info_panel_preferred_width,
+        );
         let photo_slice_limit = if cur_archive_tab == Some(0) {
             self.archive_photo_limit.max(48)
         } else {
@@ -1606,6 +1699,7 @@ impl Render for InfoPanelView {
                 &downloading_files,
                 lang,
                 pal,
+                info_width,
                 cx,
             );
         }
@@ -3673,16 +3767,10 @@ impl Render for InfoPanelView {
             body = body.child(danger);
         }
 
-        let live_vw = logical(window.viewport_size().width);
-        let is_overlay = live_vw > 100.0 && live_vw < 1160.0;
-        let info_w = if is_overlay {
-            (live_vw - 64.0 - 44.0).clamp(260.0, 312.0)
-        } else {
-            300.0
-        };
+        let is_overlay = live_vw > 100.0 && live_vw < super::OVERLAY_INFO_BP as f32;
         div()
             .id("info-panel")
-            .w(px(info_w))
+            .w(px(info_width))
             .h_full()
             .flex_shrink_0()
             .bg(pal.bg2)
