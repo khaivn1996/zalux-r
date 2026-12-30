@@ -3260,6 +3260,7 @@ fn render_bubble_body(
                 bubble_max_w,
                 pal,
                 font_px,
+                window,
                 cx,
             );
         }
@@ -4021,6 +4022,7 @@ fn render_photo_album(
     bubble_max_w: f32,
     pal: Palette,
     font_px: f32,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let total_w: f32 = 368.0f32.min(bubble_max_w).max(200.0);
@@ -4113,8 +4115,16 @@ fn render_photo_album(
             } else {
                 px(0.0)
             };
+            // px() đã tính zoom UI; scale_factor đổi sang pixel vật lý.
+            // Chỉ giữ vùng ảnh hiện trong ô album (không giữ pixel bị clip ngoài ô).
+            // Lightbox vẫn dùng URL ảnh gốc.
+            let thumb_size = crate::app::media_cache::AlbumThumbSize::for_tile(
+                f32::from(px(tile_w)) * window.scale_factor(),
+                f32::from(px(row_h)) * window.scale_factor(),
+                count,
+            );
             let tile_img: AnyElement = if let Some(arc_img) =
-                crate::ui::common::request_image_for_store(store, &thumb, 480, rot, cx)
+                crate::ui::common::request_album_thumb_for_store(store, &thumb, thumb_size, rot, cx)
             {
                 img(ImageSource::Render(arc_img))
                     .w(px(tile_w))
