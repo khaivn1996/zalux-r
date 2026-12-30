@@ -208,6 +208,16 @@ struct LightboxWinSlot {
     expect_maximized: bool,
 }
 
+/// Chỉ dùng lại đúng cửa sổ còn tồn tại của phiên đã phát yêu cầu focus.
+fn lightbox_focus_target<T: Copy + Eq>(
+    requested: T,
+    current: Option<T>,
+    same_session: bool,
+    viewer_open_and_unlocked: bool,
+) -> Option<T> {
+    (same_session && viewer_open_and_unlocked && current == Some(requested)).then_some(requested)
+}
+
 #[derive(Default)]
 struct ScreenshotWinSlot {
     handle: Option<WindowHandle<Root>>,
@@ -498,6 +508,58 @@ fn sync_lightbox_window(
             schedule_lightbox_close_reclaim(store.clone(), cx);
         }
     }
+}
+
+/// Đồng bộ vòng đời Lightbox và xử lý riêng yêu cầu focus từ thao tác người dùng.
+fn install_lightbox_window_sync(
+    store: &Entity<app::AppStore>,
+    slot: &Rc<RefCell<LightboxWinSlot>>,
+    cx: &mut App,
+) {
+    let lb_slot = slot.clone();
+    let lb_store = store.clone();
+    cx.observe(store, move |_, cx| {
+        sync_lightbox_window(&lb_store, &lb_slot, cx);
+    })
+    .detach();
+
+    let lb_slot = slot.clone();
+    cx.subscribe(store, move |store, ev: &app::AppEvent, cx| {
+        let app::AppEvent::FocusLightboxWindow { session_gen } = ev else {
+            return;
+        };
+        let Some(handle) = lb_slot.borrow().handle else {
+            // Lần đầu mở (hoặc cửa sổ đang mở dở) đã có focus: true.
+            return;
+        };
+        let session_gen = *session_gen;
+        let slot = lb_slot.clone();
+        // Cửa sổ có thể đang trên ngăn xếp dispatch; đợi cuối lượt
+        // cập nhật để tránh update lồng. Không hẹn giờ hay cướp focus
+        // từ lần notify do background hydrate.
+        cx.defer(move |cx| {
+            let target = {
+                let s = store.read(cx);
+                lightbox_focus_target(
+                    handle,
+                    slot.borrow().handle,
+                    s.session_gen == session_gen,
+                    s.lightbox.is_some()
+                        && s.lightbox_in_window
+                        && s.logged_in
+                        && !s.app_lock.locked(),
+                )
+            };
+            if let Some(target) = target {
+                let _ = target.update(cx, |_, window, _| {
+                    if !window.is_window_active() {
+                        window.activate_window();
+                    }
+                });
+            }
+        });
+    })
+    .detach();
 }
 
 /// Đồng bộ cửa sổ editor chụp màn hình toàn màn hình theo `store.screenshot_session`:
@@ -1223,16 +1285,8 @@ fn main() {
         let lightbox_win: Rc<RefCell<LightboxWinSlot>> = Rc::new(RefCell::new(LightboxWinSlot::default()));
         let screenshot_win: Rc<RefCell<ScreenshotWinSlot>> =
             Rc::new(RefCell::new(ScreenshotWinSlot::default()));
-        // Đồng bộ cửa sổ lightbox riêng theo vòng đời `store.lightbox` (#105 mở rộng):
-        // mở khi có lightbox, đóng (và lưu hình học) khi đóng.
-        {
-            let lb_slot = lightbox_win.clone();
-            let lb_store = store.clone();
-            cx.observe(&store, move |_, cx| {
-                sync_lightbox_window(&lb_store, &lb_slot, cx);
-            })
-            .detach();
-        }
+        // Đồng bộ cửa sổ lightbox riêng theo vòng đời và thao tác mở media.
+        install_lightbox_window_sync(&store, &lightbox_win, cx);
         // Đồng bộ cửa sổ editor chụp màn hình theo `store.screenshot_session`.
         {
             let ss_store = store.clone();
@@ -1846,7 +1900,18 @@ mod stdio_log_tests {
 
 #[cfg(test)]
 mod wave_b2_window_tests {
-    use super::{lightbox_clamped_size, should_start_minimized};
+    use super::{lightbox_clamped_size, lightbox_focus_target, should_start_minimized};
+
+    #[test]
+    fn lightbox_focus_request_only_targets_existing_viewer_in_current_session() {
+        assert_eq!(lightbox_focus_target(1, Some(1), true, true), Some(1));
+        // Closing, replacing the window, switching accounts or locking the app
+        // during deferred dispatch must not raise another window.
+        assert_eq!(lightbox_focus_target(1, None, true, true), None);
+        assert_eq!(lightbox_focus_target(1, Some(2), true, true), None);
+        assert_eq!(lightbox_focus_target(1, Some(1), false, true), None);
+        assert_eq!(lightbox_focus_target(1, Some(1), true, false), None);
+    }
 
     #[test]
     fn lightbox_clamped_size_never_below_960x640() {

@@ -8765,6 +8765,7 @@ pub fn media_rot_store(store: Entity<AppStore>, key: &str, deg: u32, cx: &mut Ap
 /// Mở Lightbox media + lazy-hydrate toàn bộ kho ảnh/video lịch sử của hội thoại ở nền.
 pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &mut App) {
     let (sess_gen, active_tid, need_hydrate) = store.update(cx, |s, cx| {
+        let reopen_viewer = s.lightbox.is_some() && s.lightbox_in_window;
         let active_tid = s.active.clone().unwrap_or_default();
         let cached_media = if !s.media.photos.is_empty() {
             s.media.photos.clone()
@@ -8788,6 +8789,13 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
         // vẽ overlay trong 1-2 khung đầu (gây nháy) trước khi cửa sổ riêng hiện ra.
         s.lightbox_in_window = true;
         s.lightbox = Some(LightboxState { items, index });
+        // Chỉ thao tác mở media của người dùng mới yêu cầu focus; không dùng notify
+        // từ hydrate/cache để nâng cửa sổ đang nằm phía sau.
+        if reopen_viewer {
+            cx.emit(AppEvent::FocusLightboxWindow {
+                session_gen: s.session_gen,
+            });
+        }
         cx.notify();
         let need_hydrate = s.logged_in && !active_tid.is_empty() && cached_media.is_empty();
         (s.session_gen, active_tid, need_hydrate)

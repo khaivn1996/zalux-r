@@ -2735,6 +2735,8 @@ pub enum AppEvent {
     ScrollSidebarTop,
     LoggedInChanged(bool),
     FocusMainWindow,
+    /// Yêu cầu đưa cửa sổ xem media hiện có lên trước khi người dùng mở media lần nữa.
+    FocusLightboxWindow { session_gen: u64 },
     TrayUnavailable,
     QuitApp,
     SyncIncomingCallWindow(Option<IncomingPopupState>),

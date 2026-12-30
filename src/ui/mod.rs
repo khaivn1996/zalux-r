@@ -315,6 +315,7 @@ impl RootShell {
                     cx.notify();
                 }
                 AppEvent::FocusMainWindow
+                | AppEvent::FocusLightboxWindow { .. }
                 | AppEvent::TrayUnavailable
                 | AppEvent::QuitApp
                 | AppEvent::SyncIncomingCallWindow(_)
