@@ -223,6 +223,9 @@ static PENDING_DROPS: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
 static LOGO_IMG: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
 static TICK: AtomicU64 = AtomicU64::new(1);
 static LIGHTBOX_GEN: AtomicU64 = AtomicU64::new(1);
+// Hai ca trim/close cùng đổi generation global; tuần tự với fixture Lightbox bất đồng bộ.
+#[cfg(test)]
+pub(crate) static LIGHTBOX_TEST_LOCK: Mutex<()> = Mutex::new(());
 static DROPPED_BYTES_SINCE_PURGE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static BG_PURGE_INFLIGHT: std::sync::atomic::AtomicBool =
@@ -917,7 +920,8 @@ pub fn is_emoji_in_fail_backoff(pos: &str) -> bool {
 }
 
 /// Đảm bảo ảnh được tải bất đồng bộ trên Tokio pool; trả `Some` nếu đã nằm trong RAM,
-/// hoặc đăng ký `on_ready` (gọi khi xong; nếu key đang inflight vẫn không tải trùng).
+/// hoặc đăng ký `on_ready` (ảnh media/HD báo cả khi lỗi; bên nhận đọc lại cache/backoff).
+/// Avatar/filmstrip nhỏ chỉ báo thành công; nếu key đang inflight vẫn không tải trùng.
 pub fn request_image(
     src: String,
     width: u32,
@@ -1006,8 +1010,14 @@ fn request_image_inner(
                 ws
             } else {
                 record_failed(&mut g.failed, key_bg.clone());
-                // Không gọi waiter khi tải/giải mã thất bại — tránh bão `AppStore::notify()` mỗi 24ms.
-                Vec::new()
+                // Media/Lightbox phải vẽ lại khi tải lỗi, nếu không có thể kẹt ở Loading.
+                // Chỉ thông báo một lần sau khi ghi backoff (và ngoài lock); avatar/filmstrip
+                // nhỏ vẫn giữ đường tải cũ, tránh tăng notify cho hàng loạt avatar lỗi.
+                if pool == Pool::Avatar {
+                    Vec::new()
+                } else {
+                    ws
+                }
             }
         } else {
             Vec::new()
@@ -1669,6 +1679,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn photo_failure_notifies_once_and_retry_respects_backoff() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        let path = std::env::temp_dir().join(format!(
+            "zalux-missing-photo-{}-{}.png",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let src = path.to_string_lossy().into_owned();
+        let key = make_key(&src, 960, 0, false);
+        let (tx, rx) = mpsc::channel();
+        assert!(request_image(src.clone(), 960, 0, move |key| {
+            let _ = tx.send(key);
+        }).is_none());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).ok(), Some(key.clone()),
+            "photo failure must notify the UI even without any subsequent render");
+        assert!(is_in_fail_backoff(&src, 960, 0, false));
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Err(mpsc::RecvTimeoutError::Disconnected)));
+        let failed = cache().lock().unwrap().failed[&key];
+        let (tx, rx) = mpsc::channel();
+        assert!(request_image(src.clone(), 960, 0, move |_| {
+            let _ = tx.send(());
+        }).is_none());
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        assert_eq!(cache().lock().unwrap().failed[&key], failed);
+        assert!(!cache().lock().unwrap().inflight.contains_key(&key));
+        // Khi tệp lại khả dụng, chỉ retry theo nhịp backoff hiện có, không có timer mới.
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([31, 72, 92, 255]))
+            .save(&path).unwrap();
+        cache().lock().unwrap().failed.get_mut(&key).unwrap().0 =
+            Instant::now() - Duration::from_secs(FAIL_BACKOFF_SECS + 1);
+        let (tx, rx) = mpsc::channel();
+        assert!(request_image(src.clone(), 960, 0, move |key| {
+            let _ = tx.send(key);
+        }).is_none());
+        let done = rx.recv_timeout(Duration::from_secs(5));
+        let _ = std::fs::remove_file(path);
+        assert_eq!(done.ok(), Some(key));
+        assert!(get_cached(&src, 960, 0).is_some());
+        assert!(!is_in_fail_backoff(&src, 960, 0, false));
+    }
+
+    #[test]
     fn decode_sized_caps_very_tall_screenshot_height() {
         // Ảnh dọc siêu dài (400x6000) khi preview ở width=960 phải bị giới hạn chiều cao ≤ 2880px
         // thay vì giữ nguyên 6000px vượt giới hạn GPU texture 4096px.
@@ -1699,6 +1752,7 @@ mod tests {
 
     #[test]
     fn release_after_lightbox_bumps_gen_and_caps_pools() {
+        let _guard = LIGHTBOX_TEST_LOCK.lock().unwrap();
         let gen_before = LIGHTBOX_GEN.load(Ordering::SeqCst);
         release_after_lightbox();
         let gen_after = LIGHTBOX_GEN.load(Ordering::SeqCst);
@@ -1713,6 +1767,7 @@ mod tests {
 
     #[test]
     fn trim_for_tray_caps_pools_and_clears_lightbox_and_hover() {
+        let _guard = LIGHTBOX_TEST_LOCK.lock().unwrap();
         trim_for_tray();
         let g = cache().lock().unwrap();
         assert_eq!(g.lightbox_hd.entries.len(), 0);

@@ -106,6 +106,9 @@ fn request_lb_image(
     cx.spawn(async move |cx: &mut AsyncApp| {
         if let Ok(key) = rx.await {
             let _ = weak.update(cx, |s, cx| {
+                if s.lightbox.is_none() {
+                    return;
+                }
                 s.media_cache_rev = s.media_cache_rev.wrapping_add(1);
                 cx.emit(AppEvent::MediaCacheUpdated(key));
                 cx.notify();
@@ -114,6 +117,72 @@ fn request_lb_image(
     })
     .detach();
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhotoStageStatus {
+    Loading,
+    Original,
+    PreviewLoadingOriginal,
+    PreviewOnly,
+    Unavailable,
+}
+
+// Không tải lại cùng tài nguyên chỉ vì URL có chữ ký CDN khác.
+fn distinct_photo_thumb(url: &str, thumb: &str) -> bool {
+    if thumb.is_empty() || thumb == url {
+        return false;
+    }
+    let remote = |src: &str| src.starts_with("http://") || src.starts_with("https://");
+    !remote(url) || !remote(thumb) || api::img_cache_key(url, 0) != api::img_cache_key(thumb, 0)
+}
+
+fn resolve_photo_stage(
+    url: &str,
+    thumb: &str,
+    rot: u32,
+    mut request: impl FnMut(&str, u32, u32) -> Option<Arc<RenderImage>>,
+) -> (Option<Arc<RenderImage>>, PhotoStageStatus) {
+    let url = url.trim();
+    let thumb = thumb.trim();
+    if let Some(original) = request(url, 0, rot) {
+        return (Some(original), PhotoStageStatus::Original);
+    }
+    let original_failed = media_cache::is_in_fail_backoff(url, 0, rot, false);
+    // Tận dụng cache preview trước (gồm cả tier nhỏ của chat/filmstrip).
+    let preview = [960, 512, 160].into_iter().find_map(|width| {
+        media_cache::get_cached(url, width, rot).or_else(|| {
+            if thumb.is_empty() || thumb == url {
+                None
+            } else {
+                media_cache::get_cached(thumb, width, rot)
+            }
+        })
+    });
+    if let Some(preview) = preview {
+        let status = if original_failed {
+            PhotoStageStatus::PreviewOnly
+        } else {
+            PhotoStageStatus::PreviewLoadingOriginal
+        };
+        return (Some(preview), status);
+    }
+    if !original_failed {
+        return (None, PhotoStageStatus::Loading);
+    }
+    // Chỉ thử thumb riêng đã có trong tin nhắn nếu bản gốc không tải được.
+    // Không dựng URL mới, không vượt backoff của thumbnail vừa tải lỗi ở filmstrip.
+    if distinct_photo_thumb(url, thumb)
+        && !media_cache::is_in_fail_backoff(thumb, 160, rot, false)
+    {
+        if let Some(preview) = request(thumb, 960, rot) {
+            return (Some(preview), PhotoStageStatus::PreviewOnly);
+        }
+        if !media_cache::is_in_fail_backoff(thumb, 960, rot, false) {
+            return (None, PhotoStageStatus::Loading);
+        }
+    }
+    (None, PhotoStageStatus::Unavailable)
 }
 
 /// View GPUI độc lập hiển thị Lightbox toàn cửa sổ.
@@ -2085,30 +2154,11 @@ impl Render for LightboxView {
             // Tải bản gốc 100% độ phân giải (`width = 0` → bucket `#orig`, KHÔNG downscale).
             // Trong lúc bản gốc đang giải mã (~20-80ms), hiện tức thì bản preview từ RAM cache
             // (nếu đã mở trong chat) kèm nhãn nhỏ "Đang tải bản gốc…" thay vì khung trống.
-            let loaded_orig = request_lb_image(&self.store, &url, 0, rot, cx);
-            let orig_failed = loaded_orig.is_none()
-                && media_cache::is_in_fail_backoff(&url, 0, rot, false);
-            let (display_img, loading_hd) = if let Some(img) = loaded_orig {
-                (Some(img), false)
-            } else {
-                let preview = media_cache::get_cached(&url, 960, rot)
-                    .or_else(|| {
-                        if !thumb.is_empty() && thumb != url {
-                            media_cache::get_cached(&thumb, 960, rot)
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| media_cache::get_cached(&url, 160, rot))
-                    .or_else(|| {
-                        if !thumb.is_empty() {
-                            media_cache::get_cached(&thumb, 160, rot)
-                        } else {
-                            None
-                        }
-                    });
-                (preview, !orig_failed)
-            };
+            let (display_img, photo_status) = resolve_photo_stage(&url, &thumb, rot, |src, w, r| {
+                request_lb_image(&self.store, src, w, r, cx)
+            });
+            let loading_hd = photo_status == PhotoStageStatus::PreviewLoadingOriginal;
+            let original_ready = photo_status == PhotoStageStatus::Original;
             if let Some(arc_img) = display_img {
                 let sz = arc_img.size(0);
                 let nat_w = (sz.width.0 as f32).max(1.0);
@@ -2126,10 +2176,10 @@ impl Render for LightboxView {
                 let fit_w = (nat_w * fit_scale * zoom_val as f32).max(1.0);
                 let fit_h = (nat_h * fit_scale * zoom_val as f32).max(1.0);
                 let img_radius = if zoom_val <= 1.01 { 10.0 } else { 0.0 };
-                if !loading_hd {
+                if original_ready {
                     self.maybe_ocr_detect_and_pending(arc_img.clone(), &slide_key, rot, &url, cx);
                 }
-                let ocr_overlays: Vec<AnyElement> = if !loading_hd && self.ocr_popup.show_bboxes {
+                let ocr_overlays: Vec<AnyElement> = if original_ready && self.ocr_popup.show_bboxes {
                     match self.ocr_popup.result().cloned() {
                         Some(res) => {
                             let view_ent = cx.entity().clone();
@@ -2236,7 +2286,7 @@ impl Render for LightboxView {
                             )
                             .children(ocr_overlays),
                     )
-                    .when(loading_hd, |el| {
+                    .when(!original_ready, |el| {
                         el.child(
                             div()
                                 .absolute()
@@ -2250,7 +2300,15 @@ impl Render for LightboxView {
                                 .border_color(hexa(0xffffff, 0.14))
                                 .text_size(px(11.5))
                                 .text_color(hex(0xdce6f5))
-                                .child(t(lang, "Đang tải bản gốc HD…", "Loading HD original…")),
+                                .child(if loading_hd {
+                                    t(lang, "Đang tải bản gốc HD…", "Loading HD original…")
+                                } else {
+                                    t(
+                                        lang,
+                                        "Không tải được ảnh gốc · Xem trước",
+                                        "Original unavailable · Preview",
+                                    )
+                                }),
                         )
                     })
                     .into_any_element()
@@ -2272,7 +2330,11 @@ impl Render for LightboxView {
                         div()
                             .text_size(px(12.5))
                             .text_color(hex(0x8a97ad))
-                            .child(t(lang, "Đang tải ảnh…", "Loading photo…")),
+                            .child(if photo_status == PhotoStageStatus::Unavailable {
+                                t(lang, "Không tải được ảnh", "Could not load photo")
+                            } else {
+                                t(lang, "Đang tải ảnh…", "Loading photo…")
+                            }),
                     )
                     .into_any_element()
             }
@@ -4002,6 +4064,85 @@ pub fn render_lightbox(view: &Entity<LightboxView>) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::{clamp_lb_zoom, filmstrip_window};
+
+    #[test]
+    fn distinct_thumb_ignores_signature_only_changes() {
+        use super::distinct_photo_thumb;
+        assert!(!distinct_photo_thumb("", ""));
+        assert!(!distinct_photo_thumb("same.png", "same.png"));
+        assert!(!distinct_photo_thumb(
+            "https://example.invalid/a.jpg?sig=old&id=1",
+            "https://example.invalid/a.jpg?id=1&sig=new",
+        ));
+        assert!(distinct_photo_thumb(
+            "https://example.invalid/a.jpg?id=1",
+            "https://example.invalid/a.jpg?id=2",
+        ));
+        assert!(distinct_photo_thumb("original.png", "thumb.png"));
+    }
+
+    #[test]
+    fn photo_stage_leaves_loading_for_local_original_preview_or_failure() {
+        use super::{PhotoStageStatus, resolve_photo_stage};
+        use crate::app::media_cache;
+        use std::sync::mpsc;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let _guard = media_cache::LIGHTBOX_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "zalux-photo-stage-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let original = dir.join("original.png");
+        let thumb = dir.join("thumb.png");
+        let missing = dir.join("missing.png");
+        let corrupt = dir.join("corrupt.png");
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([5, 25, 75, 255])).save(&original).unwrap();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([50, 160, 40, 255])).save(&thumb).unwrap();
+        std::fs::write(&corrupt, b"not an image").unwrap();
+        let path = |p: &std::path::Path| p.to_str().unwrap().to_string();
+        let original = path(&original);
+        let thumb = path(&thumb);
+        let missing = path(&missing);
+        let corrupt = path(&corrupt);
+        for (url, thumb, expected) in [
+            (&original, &thumb, PhotoStageStatus::Original),
+            (&missing, &thumb, PhotoStageStatus::PreviewOnly),
+            (&missing, &missing, PhotoStageStatus::Unavailable),
+            (&missing, &corrupt, PhotoStageStatus::Unavailable),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut terminal = None;
+            // Cùng bộ điều phối dùng trong Render; gọi lại khi nhận callback thật từ cache,
+            // không phải đồng hồ tự vẽ lại. Không gọi CDN hoặc dùng dữ liệu người dùng.
+            for _ in 0..4 {
+                let state = resolve_photo_stage(url, thumb, 0, |src, w, r| {
+                    let tx = tx.clone();
+                    media_cache::request_image(src.to_string(), w, r, move |key| {
+                        let _ = tx.send(key);
+                    })
+                });
+                if !matches!(state.1, PhotoStageStatus::Loading | PhotoStageStatus::PreviewLoadingOriginal) {
+                    terminal = Some(state);
+                    break;
+                }
+                rx.recv_timeout(Duration::from_secs(5)).expect("loader must wake Lightbox after completion");
+            }
+            let (img, status) = terminal.expect("finite terminal state");
+            assert_eq!(status, expected);
+            assert_eq!(img.is_some(), status != PhotoStageStatus::Unavailable);
+            if let Some(img) = img {
+                let size = img.size(0);
+                assert_eq!(size.width.0, if status == PhotoStageStatus::Original {4} else {2});
+            }
+        }
+    }
 
     #[test]
     fn filmstrip_window_centers_and_clamps_smoothly() {

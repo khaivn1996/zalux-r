@@ -3824,9 +3824,26 @@ fn render_media_bubble(
             .rounded_br(r_bot)
             .bg(if is_doodle { hex(0xf8fafc) } else { pal.surface2 })
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
+            .gap(px(4.0))
             .child(icon(IconKind::Image, 24.0, pal.faint))
+            .when(
+                !is_video
+                    && !is_doodle
+                    && crate::app::media_cache::is_in_fail_backoff(&thumb_url, width_hint, rot, false),
+                |el| {
+                    el.child(
+                        div()
+                            .px(px(4.0))
+                            .text_center()
+                            .text_size(px(11.0))
+                            .text_color(pal.muted)
+                            .child(t(lang, "Không tải được ảnh", "Could not load photo")),
+                    )
+                },
+            )
             .into_any_element()
     };
 
