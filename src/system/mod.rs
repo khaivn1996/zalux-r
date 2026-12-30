@@ -9,6 +9,7 @@ pub mod hotkey_probe;
 pub mod notification;
 pub mod ocr;
 pub mod profiles;
+pub mod recent_download_dir;
 pub mod screenshot;
 pub mod single_instance;
 pub mod sound;

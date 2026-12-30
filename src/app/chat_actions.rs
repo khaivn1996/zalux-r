@@ -8053,14 +8053,14 @@ pub async fn hydrate_saved_files_async(store: Entity<AppStore>, cx: &mut AsyncAp
 }
 
 /// Lưu tệp ra thư mục người dùng chọn qua hộp thoại Save As gốc của OS:
-/// - Mặc định trỏ sẵn vào thư mục Download đã chọn (hoặc tự nhận diện `Downloads` của OS).
+/// - Trỏ vào thư mục đã lưu thành công gần nhất của tài khoản, hoặc thư mục Download mặc định.
 /// - Nếu đã trùng tên trong thư mục đích, tự động gợi ý `ten (1).ext`, `ten (2).ext`…
 /// - Nếu tệp đã có trong kho tài khoản (`accounts/<uid>/files/...`) thì copy tức thì không tải mạng lại;
 ///   chưa có thì stream trực tiếp không giới hạn dung lượng.
 pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String, cx: &mut App) {
-    let (logged_in, sess_gen, lang) = {
+    let (logged_in, sess_gen, uid, lang) = {
         let s = store.read(cx);
-        (s.logged_in, s.session_gen, s.lang())
+        (s.logged_in, s.session_gen, s.my_uid.clone(), s.lang())
     };
     if !logged_in {
         return;
@@ -8086,9 +8086,22 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let default_dir = crate::system::window_state::effective_download_dir();
-        let suggested = api::next_download_file_name(&default_dir, &name_clean);
+        let picker_uid = uid.clone();
+        let picker_name = name_clean.clone();
         let picked = spawn_bg(async move {
-            crate::app::save_file_dialog_native(&dlg_title, &default_dir, &suggested).await
+            let (initial_dir, suggested) = tokio::task::spawn_blocking(move || {
+                let initial_dir = system::recent_download_dir::initial_dir(&picker_uid, None, default_dir);
+                let suggested = system::recent_download_dir::suggested_name(
+                    initial_dir.as_deref(), &picker_name,
+                );
+                (initial_dir, suggested)
+            })
+            .await
+            .ok()?;
+            if api::current_session_gen() != sess_gen {
+                return None;
+            }
+            crate::app::save_file_dialog_native(&dlg_title, initial_dir.as_deref(), &suggested).await
         })
         .await
         .ok()
@@ -8100,6 +8113,7 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
         let (started, active_tid) = store.update(cx, |s, cx| {
             if !s.logged_in
                 || s.session_gen != sess_gen
+                || s.my_uid != uid
                 || s.downloading_files.contains(&url)
             {
                 return (false, String::new());
@@ -8116,17 +8130,32 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
         let url_bg = url.clone();
         let dest_bg = dest_path.clone();
         let tid_bg = active_tid.clone();
+        let uid_bg = uid.clone();
         let res = spawn_bg(async move {
-            api::export_media_to_path(&tid_bg, &url_bg, &dest_bg).await
+            if api::current_session_gen() != sess_gen {
+                return Err("Phiên đăng nhập đã thay đổi".to_string());
+            }
+            let result = api::export_media_to_path(&tid_bg, &url_bg, &dest_bg).await;
+            if result.is_ok() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if api::current_session_gen() == sess_gen {
+                        if let Some(dir) = dest_bg.parent() {
+                            system::recent_download_dir::remember_dir(&uid_bg, dir);
+                        }
+                    }
+                })
+                .await;
+            }
+            result
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
 
         let reload_info = store.update(cx, |s, cx| {
-            s.downloading_files.remove(&url);
-            if !s.logged_in || s.session_gen != sess_gen {
+            if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
                 return false;
             }
+            s.downloading_files.remove(&url);
             match res {
                 Ok(saved_path) => {
                     // Cập nhật `saved_files` để bubble & Info sidebar chuyển ngay sang "Đã tải"
@@ -8638,7 +8667,7 @@ pub fn open_saved_media_folder(store: Entity<AppStore>, idx: usize, cx: &mut App
 /// Cập nhật `saved_files` của mọi mục sang đường dẫn mới để "Mở trong thư mục"
 /// và nút hover mở đúng thư mục vừa chọn (ghi đè đường dẫn lưu trước đó).
 pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (sess_gen, tid, items, initial_dir, lang) = {
+    let (sess_gen, uid, tid, items, previous_album_dir, lang) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
@@ -8667,7 +8696,7 @@ pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         if items.is_empty() {
             return;
         }
-        let initial_dir = s
+        let previous_album_dir = s
             .messages
             .get(idx)
             .and_then(crate::ui::menu::media_menu_of)
@@ -8676,17 +8705,35 @@ pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 std::path::Path::new(&p)
                     .parent()
                     .map(|d| d.to_path_buf())
-            })
-            .filter(|d| d.is_dir())
-            .unwrap_or_else(crate::system::window_state::effective_download_dir);
-        (s.session_gen, tid, items, initial_dir, s.lang())
+            });
+        (
+            s.session_gen,
+            s.my_uid.clone(),
+            tid,
+            items,
+            previous_album_dir,
+            s.lang(),
+        )
     };
     let total = items.len();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let dlg_title =
             i18n::t(lang, "Chọn thư mục lưu ảnh", "Choose folder to save images").to_string();
+        let picker_uid = uid.clone();
         let picked = spawn_bg(async move {
-            crate::app::pick_folder_native(&dlg_title, Some(&initial_dir)).await
+            let initial_dir = tokio::task::spawn_blocking(move || {
+                system::recent_download_dir::initial_dir(
+                    &picker_uid,
+                    previous_album_dir,
+                    system::window_state::effective_download_dir(),
+                )
+            })
+            .await
+            .ok()?;
+            if api::current_session_gen() != sess_gen {
+                return None;
+            }
+            crate::app::pick_folder_native(&dlg_title, initial_dir.as_deref()).await
         })
         .await
         .ok()
@@ -8695,14 +8742,26 @@ pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             return;
         };
         let dir = std::path::PathBuf::from(dir_str);
-        if !dir.is_dir() {
+        let still_current = store.read_with(cx, |s, _| {
+            s.logged_in && s.session_gen == sess_gen && s.my_uid == uid
+        });
+        if !still_current {
             return;
         }
         let tid_bg = tid.clone();
         let dir_bg = dir.clone();
+        let uid_bg = uid.clone();
         let saved = spawn_bg(async move {
             let mut saved: Vec<(String, String)> = Vec::new();
+            if !dir_bg.is_absolute()
+                || !tokio::fs::metadata(&dir_bg).await.is_ok_and(|m| m.is_dir())
+            {
+                return saved;
+            }
             for (url, name) in items {
+                if api::current_session_gen() != sess_gen {
+                    break;
+                }
                 let unique = api::next_download_file_name(&dir_bg, &name);
                 let dest = dir_bg.join(&unique);
                 match api::export_media_to_path(&tid_bg, &url, &dest).await {
@@ -8712,15 +8771,23 @@ pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                     }
                 }
             }
+            if !saved.is_empty() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if api::current_session_gen() == sess_gen {
+                        system::recent_download_dir::remember_dir(&uid_bg, &dir_bg);
+                    }
+                })
+                .await;
+            }
             saved
         })
         .await
         .unwrap_or_default();
         let ok = saved.len();
         let dir_string = dir.to_string_lossy().into_owned();
-        store.update(cx, |s, cx| {
-            if !s.logged_in || s.session_gen != sess_gen {
-                return;
+        let still_current = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen || s.my_uid != uid {
+                return false;
             }
             for (u, p) in &saved {
                 // Ghi đè đường dẫn lưu trước đó → mọi action "Mở thư mục" trỏ thư mục mới.
@@ -8741,8 +8808,9 @@ pub fn save_album_to_folder(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             };
             s.show_toast(msg, ok < total, cx);
             cx.notify();
+            true
         });
-        if ok > 0 {
+        if still_current && ok > 0 {
             crate::app::reveal_in_folder(&dir_string);
         }
     })

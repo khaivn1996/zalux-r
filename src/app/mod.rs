@@ -707,14 +707,13 @@ pub async fn pick_folder_native(title: &str, initial_dir: Option<&Path>) -> Opti
         .map(|h| h.path().to_string_lossy().into_owned())
 }
 
-/// Mở hộp thoại Lưu tệp (Save As) trỏ sẵn vào thư mục tải xuống mặc định với tên gợi ý
-/// (đã tự gắn `(1)`, `(2)`… nếu trùng tên).
+/// Mở hộp thoại Lưu tệp (Save As), ưu tiên thư mục hợp lệ do caller chọn
+/// và tên gợi ý đã tránh trùng. Không tự tạo lại thư mục đã biến mất.
 pub async fn save_file_dialog_native(
     title: &str,
-    initial_dir: &Path,
+    initial_dir: Option<&Path>,
     suggested_name: &str,
 ) -> Option<std::path::PathBuf> {
-    let _ = std::fs::create_dir_all(initial_dir);
     let mut dlg = rfd::AsyncFileDialog::new()
         .set_title(title)
         .set_file_name(suggested_name);
@@ -726,8 +725,8 @@ pub async fn save_file_dialog_native(
     {
         dlg = dlg.add_filter(extension, &[extension]);
     }
-    if initial_dir.is_dir() {
-        dlg = dlg.set_directory(initial_dir);
+    if let Some(dir) = initial_dir.filter(|d| d.is_dir()) {
+        dlg = dlg.set_directory(dir);
     }
     dlg.save_file().await.map(|h| h.path().to_path_buf())
 }
