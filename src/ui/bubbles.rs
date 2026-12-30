@@ -3281,6 +3281,7 @@ fn render_bubble_body(
                     pal,
                     lang,
                     font_px,
+                    f32::from(px(1.0)) * window.scale_factor(),
                     cx,
                 );
             }
@@ -3697,6 +3698,68 @@ fn compute_media_box(
     (sw.clamp(min_w, max_w).round(), sh.clamp(100.0, max_h).round())
 }
 
+/// Ảnh tĩnh lẻ dùng Cover. Hai cạnh preview sau decode phải đủ pixel cho
+/// khung thực tế (kể cả chiều bị giới hạn bởi min-height/width), không chỉ
+/// so chiều ngang. Chừa 1px cho sai số làm tròn của layout/DPI.
+fn still_preview_covers_box(
+    dims: (u32, u32),
+    has_caption: bool,
+    max_bubble_w: f32,
+    physical_scale: f32,
+) -> bool {
+    if dims.0 == 0 || dims.1 == 0 || !physical_scale.is_finite() || physical_scale <= 0.0 {
+        return false;
+    }
+    let (w, h) = compute_media_box(Some(dims), 0, has_caption, max_bubble_w);
+    f64::from(dims.0) >= (f64::from(w) * f64::from(physical_scale)).ceil() + 1.0
+        && f64::from(dims.1) >= (f64::from(h) * f64::from(physical_scale)).ceil() + 1.0
+}
+
+/// Chỉ hạ tier khi metadata đủ rõ và kích thước decode ước tính vẫn đủ nét
+/// ở zoom UI × DPI hiện tại. Hai tier ổn định, không tạo key cho mỗi lần resize.
+fn still_photo_preview_width(
+    raw_dims: Option<(u32, u32)>,
+    has_caption: bool,
+    max_bubble_w: f32,
+    physical_scale: f32,
+) -> u32 {
+    let Some((w, h)) = raw_dims.filter(|&(w, h)| w > 0 && h > 0) else {
+        return 960;
+    };
+    let compact = crate::app::media_cache::COMPACT_CHAT_PREVIEW_WIDTH;
+    // Khớp giới hạn cả hai chiều trong decode_bytes_to_render_image_sized_inner.
+    let max_h = compact * 3;
+    if w <= compact && h <= max_h {
+        return 960; // Không tiết kiệm pixel, giữ cache key cũ.
+    }
+    let resize = (f64::from(compact) / f64::from(w))
+        .min(f64::from(max_h) / f64::from(h))
+        .min(1.0);
+    let projected = (
+        (f64::from(w) * resize).floor().max(1.0) as u32,
+        (f64::from(h) * resize).floor().max(1.0) as u32,
+    );
+    if still_preview_covers_box(projected, has_caption, max_bubble_w, physical_scale) {
+        compact
+    } else {
+        960
+    }
+}
+
+/// Metadata có thể khác ảnh thật. Nếu preview chạm giới hạn resize nhưng
+/// không phủ đủ khung dựa trên kích thước thật, nâng lại tier 960px.
+/// Ảnh gốc vốn nhỏ hơn cả hai giới hạn không cần decode lần nữa.
+fn compact_preview_needs_larger(
+    dims: (u32, u32),
+    has_caption: bool,
+    max_bubble_w: f32,
+    physical_scale: f32,
+) -> bool {
+    let compact = crate::app::media_cache::COMPACT_CHAT_PREVIEW_WIDTH;
+    (dims.0 >= compact || dims.1 >= compact * 3)
+        && !still_preview_covers_box(dims, has_caption, max_bubble_w, physical_scale)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_media_bubble(
     store: &Entity<AppStore>,
@@ -3709,6 +3772,7 @@ fn render_media_bubble(
     pal: Palette,
     lang: Lang,
     font_px: f32,
+    physical_scale: f32,
     cx: &mut App,
 ) -> AnyElement {
     let ms = m::media_src(&att.kind, &att.thumb, &att.url, &att.href);
@@ -3742,10 +3806,53 @@ fn render_media_bubble(
             .unwrap_or(0)
     };
     let has_caption = !caption.trim().is_empty() && !is_placeholder_text(caption);
-    let width_hint = if is_video { 480 } else { 960 };
-    let loaded_img =
-        crate::ui::common::request_image_for_store(store, &thumb_url, width_hint, rot, cx);
     let raw_dims = m::media_dims(&msg.raw);
+    let compact_eligible = !is_video
+        && !is_gif
+        && !is_doodle
+        && rot % 360 == 0
+        && !thumb_url.starts_with("data:");
+    let compact = crate::app::media_cache::COMPACT_CHAT_PREVIEW_WIDTH;
+    let width_hint = if is_video {
+        480
+    } else if compact_eligible {
+        still_photo_preview_width(raw_dims, has_caption, bubble_max_w, physical_scale)
+    } else {
+        960
+    };
+    let loaded_img = if width_hint == compact {
+        if let Some(preview) = crate::app::media_cache::get_cached(&thumb_url, compact, rot) {
+            let sz = preview.size(0);
+            if preview.frame_count() == 1
+                && compact_preview_needs_larger(
+                    (sz.width.0.max(1) as u32, sz.height.0.max(1) as u32),
+                    has_caption,
+                    bubble_max_w,
+                    physical_scale,
+                )
+            {
+                // Metadata sai: giữ preview đang hiện đến khi bản 960px sẵn sàng.
+                crate::ui::common::request_image_for_store(store, &thumb_url, 960, rot, cx)
+                    .or(Some(preview))
+            } else {
+                Some(preview)
+            }
+        } else {
+            // Nếu tier lớn còn nóng (vd vừa giảm DPI/zoom, hoặc metadata sai),
+            // dùng ngay, không giải mã thêm bản nhỏ chỉ để thay một cache hit.
+            crate::app::media_cache::get_cached(&thumb_url, 960, rot).or_else(|| {
+                crate::ui::common::request_image_for_store(store, &thumb_url, compact, rot, cx)
+            })
+        }
+    } else {
+        let loaded = crate::ui::common::request_image_for_store(store, &thumb_url, width_hint, rot, cx);
+        if compact_eligible && loaded.is_none() {
+            // Tier 960 vẫn được yêu cầu; giữ ảnh cũ đến khi bản đủ nét sẵn sàng.
+            crate::app::media_cache::get_cached(&thumb_url, compact, rot)
+        } else {
+            loaded
+        }
+    };
     let natural_dims = loaded_img
         .as_ref()
         .map(|im| {
@@ -8200,6 +8307,107 @@ fn render_mention_rich_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_preview_decoded_pixels_cover_selected_box_across_zoom_dpi() {
+        use image::ImageEncoder as _;
+        let compact = crate::app::media_cache::COMPACT_CHAT_PREVIEW_WIDTH;
+        for dims in [
+            (1080, 2400),
+            (1920, 1080),
+            (1600, 1600),
+            (400, 6000),
+            (6000, 400),
+        ] {
+            let image =
+                image::RgbaImage::from_pixel(dims.0, dims.1, image::Rgba([30, 80, 170, 255]));
+            let mut raw = Vec::new();
+            image::codecs::png::PngEncoder::new_with_quality(
+                &mut raw,
+                image::codecs::png::CompressionType::Fast,
+                image::codecs::png::FilterType::NoFilter,
+            )
+            .write_image(&image, dims.0, dims.1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+            let small =
+                crate::app::media_cache::decode_bytes_to_render_image_sized(&raw, compact, 0)
+                    .expect("compact decode");
+            let old = crate::app::media_cache::decode_bytes_to_render_image_sized(&raw, 960, 0)
+                .expect("legacy decode");
+            let sm = small.size(0);
+            let lg = old.size(0);
+            let sm_dims = (sm.width.0 as u32, sm.height.0 as u32);
+            let lg_dims = (lg.width.0 as u32, lg.height.0 as u32);
+            for width in [180.0, 240.0, 380.0] {
+                for scale in [0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0] {
+                    for caption in [false, true] {
+                        if still_photo_preview_width(Some(dims), caption, width, scale) == compact {
+                            assert!(
+                                still_preview_covers_box(sm_dims, caption, width, scale),
+                                "insufficient pixels {dims:?} {sm_dims:?} {width} {scale}",
+                            );
+                            let (sw, sh) = compute_media_box(Some(sm_dims), 0, caption, width);
+                            let (lw, lh) = compute_media_box(Some(lg_dims), 0, caption, width);
+                            assert!((sw - lw).abs() <= 1.0 && (sh - lh).abs() <= 1.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Metadata dọc sai thành nguồn ngang tại DPI cao: tier nhỏ không đủ
+        // nét nên nâng về 960. Ảnh thực sự nhỏ hơn các giới hạn không decode lại.
+        assert!(compact_preview_needs_larger((512, 288), false, 380.0, 2.0));
+        assert!(!compact_preview_needs_larger((320, 200), false, 380.0, 2.0));
+        assert!(!compact_preview_needs_larger(
+            (512, 1138),
+            false,
+            380.0,
+            2.0
+        ));
+    }
+
+    #[test]
+    fn still_photo_preview_policy_uses_compact_only_when_physical_box_is_covered() {
+        assert_eq!(
+            still_photo_preview_width(Some((1080, 2400)), false, 380.0, 1.0),
+            512
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((1080, 2400)), false, 380.0, 2.0),
+            512
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((1920, 1080)), false, 380.0, 1.25),
+            512
+        );
+        // Giữ kích thước cũ nếu DPI/zoom lớn, metadata thiếu hoặc ảnh quá hẹp/rộng.
+        assert_eq!(
+            still_photo_preview_width(Some((1920, 1080)), false, 380.0, 2.0),
+            960
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((1080, 2400)), false, 380.0, 2.5),
+            960
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((400, 6000)), false, 380.0, 1.0),
+            960
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((6000, 400)), false, 380.0, 1.0),
+            960
+        );
+        assert_eq!(still_photo_preview_width(None, false, 380.0, 1.0), 960);
+        assert_eq!(
+            still_photo_preview_width(Some((320, 240)), false, 380.0, 1.0),
+            960
+        );
+        assert_eq!(
+            still_photo_preview_width(Some((1920, 1080)), false, 380.0, f32::NAN),
+            960
+        );
+    }
 
     #[test]
     fn file_ext_label_uses_path_only_never_host() {

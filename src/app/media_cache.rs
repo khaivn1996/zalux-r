@@ -23,6 +23,8 @@ const MAX_AVATAR_ENTRIES: usize = 512;
 const MAX_AVATAR_BYTES: usize = 24 * 1024 * 1024; // 24 MB (Wave A: hạ trần đỉnh RAM/VRAM, LRU nóng vẫn mở tức thì)
 const MAX_MEDIA_ENTRIES: usize = 64;
 const MAX_MEDIA_BYTES: usize = 24 * 1024 * 1024; // 24 MB (ảnh chat + lưới GIF thumb)
+/// Tier dành riêng ảnh tĩnh lẻ khi khung vật lý không cần preview 960px.
+pub(crate) const COMPACT_CHAT_PREVIEW_WIDTH: u32 = 512;
 const MAX_LIGHTBOX_ENTRIES: usize = 2;
 const MAX_LIGHTBOX_BYTES: usize = 32 * 1024 * 1024; // 32 MB (ảnh hiện tại + ảnh kề)
 const MAX_EMOJI_ENTRIES: usize = 1600;
@@ -1659,6 +1661,10 @@ fn make_key(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> String
     if square_crop {
         let sq_tier = if width <= 160 { 128 } else { 256 };
         format!("sq{sq_tier}:{}:{norm}", rotate_deg % 360)
+    } else if width == COMPACT_CHAT_PREVIEW_WIDTH {
+        // Không chia sẻ bucket "s" với preview 360/480px: tránh cache nhỏ hơn
+        // chiếm chỗ ảnh chat cần đủ pixel vật lý.
+        format!("chat512:{}:{norm}", rotate_deg % 360)
     } else {
         format!("{}:{norm}", rotate_deg % 360)
     }
@@ -1848,5 +1854,163 @@ mod tests {
         assert!(light[4] < light[8] && light[8] < light[12]);
         // Chế độ tối nâng nhẹ gamma cho tim đỏ so với chế độ sáng.
         assert!(dark[8] > light[8]);
+    }
+
+    #[test]
+    fn compact_chat_preview_has_distinct_cache_key() {
+        let url = "https://photo.example.zadn.vn/chat/test.png?t=1";
+        let signed_again = "https://photo.example.zadn.vn/chat/test.png?t=2";
+        let compact = make_key(url, COMPACT_CHAT_PREVIEW_WIDTH, 0, false);
+        for width in [0, 128, 360, 480, 560, 960] {
+            assert_ne!(compact, make_key(url, width, 0, false));
+        }
+        assert_eq!(
+            compact,
+            make_key(signed_again, COMPACT_CHAT_PREVIEW_WIDTH, 0, false),
+        );
+        assert_ne!(
+            compact,
+            make_key(url, COMPACT_CHAT_PREVIEW_WIDTH, 90, false)
+        );
+        assert_ne!(compact, make_key(url, COMPACT_CHAT_PREVIEW_WIDTH, 0, true));
+        assert_eq!(pool_for(COMPACT_CHAT_PREVIEW_WIDTH, false), Pool::Media);
+        // Cả file nội bộ và URL dùng đúng tier riêng.
+        assert_ne!(
+            make_key("/fake/photo.png", COMPACT_CHAT_PREVIEW_WIDTH, 0, false),
+            make_key("/fake/photo.png", 480, 0, false),
+        );
+    }
+
+    /// So sánh lạnh/ấm một chu kỳ chuyển qua 5 hội thoại độc lập, mỗi hội thoại
+    /// có 2 ảnh dọc. Dùng đúng request_image, đọc file local và LRU thật;
+    /// không kết nối CDN hoặc tài khoản. Chạy riêng vì cache là global.
+    #[test]
+    #[ignore = "benchmark độc lập: cargo test benchmark_standalone_photo_revisits -- --ignored --nocapture --test-threads=1"]
+    fn benchmark_standalone_photo_revisits() {
+        use image::ImageEncoder as _;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!(
+            "zalux-photo-bench-{}-{}",
+            std::process::id(),
+            next_tick(),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let image = RgbaImage::from_fn(1080, 2400, |x, y| {
+            image::Rgba([
+                ((x + 3 * y) % 251) as u8,
+                ((2 * x + y) % 241) as u8,
+                ((x / 11 + y / 13) % 239) as u8,
+                255,
+            ])
+        });
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut png,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        )
+        .write_image(&image, 1080, 2400, image::ExtendedColorType::Rgba8)
+        .unwrap();
+        let sources: Vec<String> = (0..10)
+            .map(|i| {
+                let path = root.join(format!("photo-{i}.png"));
+                std::fs::write(&path, &png).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+
+        for width in [960, COMPACT_CHAT_PREVIEW_WIDTH] {
+            // Có 3 lượt độc lập để giảm ảnh hưởng warm-up của OS/file cache.
+            for run in 0..3 {
+                clear_cache();
+                let mut results = Vec::new();
+                for cycle in 0..2 {
+                    let start = Instant::now();
+                    let mut hits = 0;
+                    let mut max_entries = 0;
+                    let mut max_bytes = 0;
+                    let mut decoded_dims = (0, 0);
+                    for group in sources.chunks(2) {
+                        let (tx, rx) = mpsc::channel();
+                        let mut pending = 0;
+                        for src in group {
+                            let done = tx.clone();
+                            if request_image(src.clone(), width, 0, move |_| {
+                                let _ = done.send(());
+                            })
+                            .is_some()
+                            {
+                                hits += 1;
+                            } else {
+                                pending += 1;
+                            }
+                        }
+                        drop(tx);
+                        for _ in 0..pending {
+                            rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                        }
+                        for src in group {
+                            // Hai ảnh đang hiển thị phải nằm trong cache sau tải.
+                            let cached =
+                                get_cached(src, width, 0).expect("visible thumbnail ready");
+                            let sz = cached.size(0);
+                            assert!(sz.width.0 == width as i32 && sz.height.0 > 0);
+                            decoded_dims = (sz.width.0, sz.height.0);
+                        }
+                        {
+                            let g = cache().lock().unwrap();
+                            max_entries = max_entries.max(g.media.entries.len());
+                            max_bytes = max_bytes.max(g.media.cur_bytes);
+                        }
+                        // Benchmark headless không upload GPU; giải phóng các Arc đã evict.
+                        if let Some(q) = PENDING_DROPS.get() {
+                            q.lock().unwrap().clear();
+                        }
+                    }
+                    let elapsed = start.elapsed().as_secs_f64() * 1e3;
+                    eprintln!("preview={width} run={run} cycle={cycle} hits={hits}/10 ms={elapsed:.2} entries={max_entries} bytes={max_bytes} dims={}x{}", decoded_dims.0, decoded_dims.1);
+                    results.push(hits);
+                }
+                if width == 960 {
+                    assert_eq!(results[1], 0);
+                } else {
+                    assert_eq!(results[1], 10);
+                }
+            }
+        }
+        // Hai ảnh decode thực ở hai tier; mô phỏng downscale về cùng khung
+        // vật lý (tỉ lệ gốc 1080/2400, Cover không cần crop). Đây là phép so
+        // pixel phần mềm, không phải screenshot GPUI/GPU.
+        let old = decode_bytes_to_render_image_sized(&png, 960, 0).unwrap();
+        let compact =
+            decode_bytes_to_render_image_sized(&png, COMPACT_CHAT_PREVIEW_WIDTH, 0).unwrap();
+        let display_sample = |decoded: &RenderImage, w, h| {
+            let sz = decoded.size(0);
+            let rgba = RgbaImage::from_raw(
+                sz.width.0 as u32,
+                sz.height.0 as u32,
+                decoded.as_bytes(0).unwrap().to_vec(),
+            )
+            .unwrap();
+            image::imageops::resize(&rgba, w, h, image::imageops::FilterType::Triangle)
+        };
+        for (w, h) in [(252, 560), (504, 1120)] {
+            let old_display = display_sample(&old, w, h);
+            let compact_display = display_sample(&compact, w, h);
+            let mae = old_display
+                .pixels()
+                .zip(compact_display.pixels())
+                .map(|(a, b)| (0..3).map(|c| u64::from(a[c].abs_diff(b[c]))).sum::<u64>())
+                .sum::<u64>() as f64
+                / f64::from(w * h * 3);
+            eprintln!("software display {w}x{h}: mean channel delta={mae:.4}/255");
+        }
+        clear_cache();
+        if let Some(q) = PENDING_DROPS.get() {
+            q.lock().unwrap().clear();
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }
